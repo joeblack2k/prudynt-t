@@ -3,8 +3,15 @@
 
 #include "liveMedia.hh"
 #include <atomic>
+#include <condition_variable>
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <semaphore>
+#include <sys/time.h>
+#include <vector>
 
 #include "IMPAudio.hpp"
 #include "IMPBackchannel.hpp"
@@ -12,7 +19,7 @@
 #include "IMPFramesource.hpp"
 #include "MsgChannel.hpp"
 
-#define MSG_CHANNEL_SIZE 20
+#define MSG_CHANNEL_SIZE 256
 #define NUM_AUDIO_CHANNELS 1
 #define NUM_VIDEO_CHANNELS 2
 
@@ -29,6 +36,8 @@ struct AudioFrame {
 struct H264NALUnit {
   std::vector<uint8_t> data;
   struct timeval time;
+  unsigned durationInMicroseconds{0};
+  bool endsAccessUnit{false};
 };
 
 struct BackchannelFrame {
@@ -106,6 +115,7 @@ struct video_stream {
   bool idr;
   int idr_fix;
   bool active{false};
+  std::atomic<bool> ready;
   IMPEncoder *imp_encoder;
   IMPFramesource *imp_framesource;
   std::shared_ptr<MsgChannel<H264NALUnit>> msgChannel;
@@ -118,7 +128,7 @@ struct video_stream {
 
   video_stream(int encChn, _stream *stream, const char *name)
       : encChn(encChn), stream(stream), name(name), running(false), idr(false),
-        idr_fix(0), imp_encoder(nullptr), imp_framesource(nullptr),
+        idr_fix(0), ready(false), imp_encoder(nullptr), imp_framesource(nullptr),
         msgChannel(std::make_shared<MsgChannel<H264NALUnit>>(MSG_CHANNEL_SIZE)),
         onDataCallback(nullptr), run_for_jpeg{false}, hasDataCallback{false} {
   }

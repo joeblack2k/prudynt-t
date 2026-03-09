@@ -13,7 +13,7 @@
 class RTSP {
 public:
   RTSP() {};
-  void addSubsession(int chnNr, _stream &stream);
+  bool addSubsession(int chnNr, _stream &stream);
   void start();
   static void *run(void *arg);
 

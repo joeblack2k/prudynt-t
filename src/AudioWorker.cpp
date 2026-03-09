@@ -26,9 +26,8 @@ void AudioWorker::process_audio_frame_direct(IMPAudioFrame &frame) {
   struct timeval encoder_time;
 
   if (frame.timeStamp > 0) {
-    // This is an accumulated frame with pre-calculated timestamp - use it!
-    encoder_time.tv_sec = frame.timeStamp / 1000000;
-    encoder_time.tv_usec = frame.timeStamp % 1000000;
+    TimestampManager::getInstance().timestampToTimeval(frame.timeStamp,
+                                                       &encoder_time);
     LOG_DEBUG("AUDIO_TIMESTAMP_ACCUMULATED: using frame.timeStamp="
               << frame.timeStamp << " tv_sec=" << encoder_time.tv_sec
               << " tv_usec=" << encoder_time.tv_usec);
@@ -106,8 +105,11 @@ void AudioWorker::process_frame(IMPAudioFrame &frame) {
 
     // If this is the first frame in the buffer, save the timestamp
     if (frameBuffer.empty()) {
-      // SINGLE SOURCE OF TRUTH: Use TimestampManager timestamp
-      bufferStartTimestamp = TimestampManager::getInstance().getTimestampUs();
+      bufferStartTimestamp =
+          frame.timeStamp > 0
+              ? TimestampManager::getInstance().normalizeTimestampUs(
+                    static_cast<uint64_t>(frame.timeStamp))
+              : TimestampManager::getInstance().getTimestampUs();
       // AUDIO SYNC DEBUG: Always log frame accumulation start for sync
       // debugging
       LOG_DEBUG("AUDIO_SYNC_ACCUMULATION_START: "
@@ -275,15 +277,10 @@ void AudioWorker::run() {
   // Using global TimestampManager for unified audio/video timeline
   LOG_DEBUG("AudioWorker using TimestampManager for unified timeline");
 
-  // Initialize AudioReframer only if needed, store in member variable
   if (global_audio[encChn]->imp_audio->format == IMPAudioFormat::AAC) {
-    reframer = std::make_unique<AudioReframer>(
-        global_audio[encChn]->imp_audio->sample_rate,
-        /* inputSamplesPerFrame */
-            global_audio[encChn]->imp_audio->sample_rate *
-            0.040,
-        /* outputSamplesPerFrame */ 1024);
-    LOG_DEBUG("AudioReframer created for channel " << encChn);
+    LOG_DEBUG("AudioReframer will be initialized from the first AAC PCM frame "
+              "for channel "
+              << encChn);
   } else {
     LOG_DEBUG("AudioReframer not needed or imp_audio not ready for channel "
               << encChn);
@@ -350,27 +347,57 @@ void AudioWorker::run() {
         // with 64-bit approach DeepSeek's recommendation: use hardware
         // timestamps as-is since they're already monotonic
 
-        if (reframer) {
-          // SINGLE SOURCE OF TRUTH: Use TimestampManager timestamp
-          uint64_t unified_timestamp =
-              TimestampManager::getInstance().getTimestampUs();
-          reframer->addFrame(reinterpret_cast<uint8_t *>(frame.virAddr),
-                             unified_timestamp);
-          while (reframer->hasMoreFrames()) {
-            size_t frameLen = 1024 * sizeof(uint16_t) *
-                              global_audio[encChn]->imp_audio->outChnCnt;
-            std::vector<uint8_t> frameData(frameLen, 0);
-            int64_t audio_ts;
-            reframer->getReframedFrame(frameData.data(), audio_ts);
-            IMPAudioFrame reframed = {
-                .bitwidth = frame.bitwidth,
-                .soundmode = frame.soundmode,
-                .virAddr = reinterpret_cast<uint32_t *>(frameData.data()),
-                .phyAddr = frame.phyAddr,
-                .timeStamp = audio_ts,
-                .seq = frame.seq,
-                .len = static_cast<int>(frameLen)};
-            process_frame(reframed);
+        if (global_audio[encChn]->imp_audio->format == IMPAudioFormat::AAC) {
+          const unsigned int inputChannels =
+              frame.soundmode == AUDIO_SOUND_MODE_STEREO ? 2U : 1U;
+          const unsigned int inputSamplesPerChannel =
+              (frame.len / sizeof(int16_t)) / inputChannels;
+
+          if (inputSamplesPerChannel == 0) {
+            LOG_WARN("Skipping empty AAC PCM frame on channel " << encChn);
+          } else {
+            if (!reframer || reframerInputChannels != inputChannels) {
+              const unsigned int maxInputSamplesPerFrame = std::max(
+                  static_cast<unsigned int>(
+                      std::max(1, global_audio[encChn]
+                                      ->imp_audio->input_samples_per_frame)),
+                  inputSamplesPerChannel);
+              reframer = std::make_unique<AudioReframer>(
+                  global_audio[encChn]->imp_audio->sample_rate, inputChannels,
+                  maxInputSamplesPerFrame,
+                  /* outputSamplesPerFrame */ 1024);
+              reframerInputChannels = inputChannels;
+              LOG_INFO("AudioReframer created for channel "
+                       << encChn
+                       << " with inputChannels=" << inputChannels
+                       << ", inputSamplesPerFrame="
+                       << maxInputSamplesPerFrame
+                       << ", outputSamplesPerFrame=1024");
+            }
+
+            const int64_t inputTimestamp =
+                frame.timeStamp > 0
+                    ? TimestampManager::getInstance().normalizeTimestampUs(
+                          static_cast<uint64_t>(frame.timeStamp))
+                    : TimestampManager::getInstance().getTimestampUs();
+            reframer->addFrame(reinterpret_cast<uint8_t *>(frame.virAddr),
+                               inputSamplesPerChannel, inputTimestamp);
+            while (reframer->hasMoreFrames()) {
+              size_t frameLen =
+                  1024 * sizeof(uint16_t) * reframerInputChannels;
+              std::vector<uint8_t> frameData(frameLen, 0);
+              int64_t audio_ts;
+              reframer->getReframedFrame(frameData.data(), audio_ts);
+              IMPAudioFrame reframed = {
+                  .bitwidth = frame.bitwidth,
+                  .soundmode = frame.soundmode,
+                  .virAddr = reinterpret_cast<uint32_t *>(frameData.data()),
+                  .phyAddr = frame.phyAddr,
+                  .timeStamp = audio_ts,
+                  .seq = frame.seq,
+                  .len = static_cast<int>(frameLen)};
+              process_frame(reframed);
+            }
           }
         } else {
           process_frame(frame);

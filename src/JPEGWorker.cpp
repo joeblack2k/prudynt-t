@@ -2,6 +2,7 @@
 
 #include "Config.hpp"
 #include "Logger.hpp"
+#include "RuntimeGuard.hpp"
 #include "WorkerUtils.hpp"
 #include "globals.hpp"
 
@@ -234,44 +235,69 @@ void *JPEGWorker::thread_entry(void *arg) {
 
   StartHelper *sh = static_cast<StartHelper *>(arg);
   int jpgChn = sh->encChn - 2;
-  int ret;
+  bool start_notified = false;
 
-  /* do not use the live config variable
-   */
-  global_jpeg[jpgChn]->streamChn = global_jpeg[jpgChn]->stream->jpeg_channel;
+  try {
+    int ret;
 
-  if (global_jpeg[jpgChn]->streamChn == 0) {
-    cfg->stream2.width = cfg->stream0.width;
-    cfg->stream2.height = cfg->stream0.height;
-  } else {
-    cfg->stream2.width = cfg->stream1.width;
-    cfg->stream2.height = cfg->stream1.height;
-  }
+    global_jpeg[jpgChn]->running = false;
+    global_jpeg[jpgChn]->active = false;
 
-  global_jpeg[jpgChn]->imp_encoder =
-      IMPEncoder::createNew(global_jpeg[jpgChn]->stream, sh->encChn,
-                            global_jpeg[jpgChn]->streamChn, "stream2");
+    global_jpeg[jpgChn]->streamChn = global_jpeg[jpgChn]->stream->jpeg_channel;
 
-  // inform main that initialization is complete
-  sh->has_started.release();
+    if (global_jpeg[jpgChn]->streamChn == 0) {
+      cfg->stream2.width = cfg->stream0.width;
+      cfg->stream2.height = cfg->stream0.height;
+    } else {
+      cfg->stream2.width = cfg->stream1.width;
+      cfg->stream2.height = cfg->stream1.height;
+    }
 
-  ret = IMP_Encoder_StartRecvPic(global_jpeg[jpgChn]->encChn);
-  LOG_DEBUG_OR_ERROR(ret, "IMP_Encoder_StartRecvPic("
-                              << global_jpeg[jpgChn]->encChn << ")");
-  if (ret != 0)
+    global_jpeg[jpgChn]->imp_encoder =
+        IMPEncoder::createNew(global_jpeg[jpgChn]->stream, sh->encChn,
+                              global_jpeg[jpgChn]->streamChn, "stream2");
+
+    sh->has_started.release();
+    start_notified = true;
+
+    ret = IMP_Encoder_StartRecvPic(global_jpeg[jpgChn]->encChn);
+    LOG_DEBUG_OR_ERROR(ret, "IMP_Encoder_StartRecvPic("
+                                << global_jpeg[jpgChn]->encChn << ")");
+    if (ret != 0) {
+      RuntimeGuard::requestRestart(RuntimeGuard::RESTART_VIDEO,
+                                   "JPEGWorker::start_recv_pic");
+      return 0;
+    }
+
+    global_jpeg[jpgChn]->active = true;
+    global_jpeg[jpgChn]->running = true;
+    JPEGWorker worker(jpgChn, sh->encChn);
+    worker.run();
+
+    global_jpeg[jpgChn]->running = false;
+    global_jpeg[jpgChn]->active = false;
+
+    if (global_jpeg[jpgChn]->imp_encoder) {
+      global_jpeg[jpgChn]->imp_encoder->deinit();
+      delete global_jpeg[jpgChn]->imp_encoder;
+      global_jpeg[jpgChn]->imp_encoder = nullptr;
+    }
+
     return 0;
-
-  global_jpeg[jpgChn]->active = true;
-  global_jpeg[jpgChn]->running = true;
-  JPEGWorker worker(jpgChn, sh->encChn);
-  worker.run();
-
-  if (global_jpeg[jpgChn]->imp_encoder) {
-    global_jpeg[jpgChn]->imp_encoder->deinit();
-
-    delete global_jpeg[jpgChn]->imp_encoder;
-    global_jpeg[jpgChn]->imp_encoder = nullptr;
+  } catch (...) {
+    RuntimeGuard::logCaughtException("JPEGWorker::thread_entry");
+    if (global_jpeg[jpgChn]->imp_encoder) {
+      global_jpeg[jpgChn]->imp_encoder->deinit();
+      delete global_jpeg[jpgChn]->imp_encoder;
+      global_jpeg[jpgChn]->imp_encoder = nullptr;
+    }
+    if (!start_notified) {
+      sh->has_started.release();
+    }
+    global_jpeg[jpgChn]->running = false;
+    global_jpeg[jpgChn]->active = false;
+    RuntimeGuard::requestRestart(RuntimeGuard::RESTART_VIDEO,
+                                 "JPEGWorker::thread_entry");
+    return nullptr;
   }
-
-  return 0;
 }

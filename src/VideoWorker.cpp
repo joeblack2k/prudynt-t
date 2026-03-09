@@ -1,9 +1,12 @@
 #include "VideoWorker.hpp"
 
+#include <chrono>
+
 #include "Config.hpp"
 #include "IMPEncoder.hpp"
 #include "IMPFramesource.hpp"
 #include "Logger.hpp"
+#include "RuntimeGuard.hpp"
 #include "TimestampManager.hpp"
 #include "WorkerUtils.hpp"
 #include "globals.hpp"
@@ -27,6 +30,8 @@ void VideoWorker::run() {
   uint32_t error_count = 0; // Keep track of polling errors
   unsigned long long ms = 0;
   bool run_for_jpeg = false;
+  int64_t last_frame_timestamp_us = -1;
+  auto last_congestion_idr_request = std::chrono::steady_clock::time_point{};
 
   while (global_video[encChn]->running) {
     /* bool helper to check if this is the active jpeg channel and a jpeg is
@@ -54,20 +59,35 @@ void VideoWorker::run() {
         // timestamps aligned to the hardware encoder timeline instead of the
         // wall-clock moment when we happened to poll the frame.
         int64_t frame_timestamp =
-            (stream.packCount > 0) ? stream.pack[0].timestamp : -1;
-        if (frame_timestamp < 0) {
-          frame_timestamp = TimestampManager::getInstance().getTimestampUs();
-        }
-
-        struct timeval frame_time;
-        frame_time.tv_sec = frame_timestamp / 1000000;
-        frame_time.tv_usec = frame_timestamp % 1000000;
-
-        unsigned frame_duration_us = 0;
+            (stream.packCount > 0)
+                ? static_cast<int64_t>(TimestampManager::getInstance()
+                                           .normalizeTimestampUs(stream.pack[0]
+                                                                     .timestamp))
+                : -1;
+        unsigned frame_duration_us = 33333;
         if (global_video[encChn]->stream->fps > 0) {
           frame_duration_us =
               1000000 / static_cast<unsigned>(global_video[encChn]->stream->fps);
         }
+
+        if (frame_timestamp < 0) {
+          frame_timestamp = TimestampManager::getInstance().getTimestampUs();
+        }
+
+        if (last_frame_timestamp_us >= 0 &&
+            frame_timestamp <= last_frame_timestamp_us) {
+          int64_t corrected_timestamp =
+              last_frame_timestamp_us + frame_duration_us;
+          LOG_DEBUG("Corrected non-monotonic video timestamp on channel "
+                    << encChn << ": raw=" << frame_timestamp
+                    << " corrected=" << corrected_timestamp);
+          frame_timestamp = corrected_timestamp;
+        }
+        last_frame_timestamp_us = frame_timestamp;
+
+        struct timeval frame_time;
+        frame_time.tv_sec = frame_timestamp / 1000000;
+        frame_time.tv_usec = frame_timestamp % 1000000;
 
         LOG_DEBUG("VIDEO_TIMESTAMP_1_PROCESS: frame_timestamp="
                   << frame_timestamp << " frame_time.tv_sec="
@@ -128,11 +148,24 @@ void VideoWorker::run() {
             }
 
             if (global_video[encChn]->idr == true) {
-              if (!global_video[encChn]->msgChannel->write(nalu)) {
-                LOG_ERROR("video " << "channel:" << encChn << ", "
-                                   << "package:" << i << " of "
-                                   << stream.packCount << ", " << "packageSize:"
-                                   << nalu.data.size() << ".  !sink clogged!");
+              const size_t nalu_size = nalu.data.size();
+              if (!global_video[encChn]->msgChannel->write(std::move(nalu))) {
+                // Queue overflow: oldest buffered NAL was dropped to keep the
+                // newest data flowing. Avoid forcing IDR on every overflow,
+                // because that can amplify congestion and decoder errors.
+                LOG_WARN("video channel:" << encChn << ", package:" << i
+                                          << " of " << stream.packCount
+                                          << ", packageSize:" << nalu_size
+                                          << ". sink congested, dropped oldest "
+                                             "queued NAL");
+
+                const auto now = std::chrono::steady_clock::now();
+                if (last_congestion_idr_request == std::chrono::steady_clock::time_point{} ||
+                    now - last_congestion_idr_request >=
+                        std::chrono::seconds(1)) {
+                  IMP_Encoder_RequestIDR(encChn);
+                  last_congestion_idr_request = now;
+                }
               } else {
                 std::unique_lock<std::mutex> lock_stream{
                     global_video[encChn]->onDataCallbackLock};
@@ -230,53 +263,106 @@ void VideoWorker::run() {
 void *VideoWorker::thread_entry(void *arg) {
   StartHelper *sh = static_cast<StartHelper *>(arg);
   int encChn = sh->encChn;
+  bool start_notified = false;
 
   LOG_DEBUG("Start stream_grabber thread for stream " << encChn);
 
-  int ret;
+  try {
+    int ret;
 
-  global_video[encChn]->imp_framesource = IMPFramesource::createNew(
-      global_video[encChn]->stream, &cfg->sensor, encChn);
-  global_video[encChn]->imp_encoder = IMPEncoder::createNew(
-      global_video[encChn]->stream, encChn, encChn, global_video[encChn]->name);
-  global_video[encChn]->imp_framesource->enable();
-  global_video[encChn]->run_for_jpeg = false;
+    global_video[encChn]->ready = false;
+    global_video[encChn]->running = false;
+    global_video[encChn]->active = false;
+    global_video[encChn]->imp_framesource = IMPFramesource::createNew(
+        global_video[encChn]->stream, &cfg->sensor, encChn);
+    global_video[encChn]->imp_encoder = IMPEncoder::createNew(
+        global_video[encChn]->stream, encChn, encChn,
+        global_video[encChn]->name);
 
-  // inform main that initialization is complete
-  sh->has_started.release();
+    auto fail_init = [&]() {
+      global_video[encChn]->ready = false;
+      global_video[encChn]->running = false;
+      global_video[encChn]->active = false;
+      if (global_video[encChn]->imp_encoder) {
+        global_video[encChn]->imp_encoder->deinit();
+        delete global_video[encChn]->imp_encoder;
+        global_video[encChn]->imp_encoder = nullptr;
+      }
+      if (global_video[encChn]->imp_framesource) {
+        delete global_video[encChn]->imp_framesource;
+        global_video[encChn]->imp_framesource = nullptr;
+      }
+      if (!start_notified) {
+        sh->has_started.release();
+        start_notified = true;
+      }
+      RuntimeGuard::requestRestart(RuntimeGuard::RESTART_VIDEO,
+                                   "VideoWorker::fail_init");
+      return static_cast<void *>(nullptr);
+    };
 
-  ret = IMP_Encoder_StartRecvPic(encChn);
-  LOG_DEBUG_OR_ERROR(ret, "IMP_Encoder_StartRecvPic(" << encChn << ")");
-  if (ret != 0)
+    ret = global_video[encChn]->imp_framesource->enable();
+    if (ret != 0) {
+      LOG_ERROR("Failed to enable frame source for stream " << encChn);
+      return fail_init();
+    }
+    global_video[encChn]->run_for_jpeg = false;
+
+    ret = IMP_Encoder_StartRecvPic(encChn);
+    LOG_DEBUG_OR_ERROR(ret, "IMP_Encoder_StartRecvPic(" << encChn << ")");
+    if (ret != 0) {
+      return fail_init();
+    }
+
+    IMP_Encoder_RequestIDR(encChn);
+    LOG_DEBUG("IMP_Encoder_RequestIDR(" << encChn << ")");
+    global_video[encChn]->idr_fix = 2;
+
+    global_video[encChn]->active = true;
+    global_video[encChn]->running = true;
+    global_video[encChn]->ready = true;
+
+    sh->has_started.release();
+    start_notified = true;
+
+    VideoWorker worker(encChn);
+    worker.run();
+
+    global_video[encChn]->ready = false;
+    ret = IMP_Encoder_StopRecvPic(encChn);
+    LOG_DEBUG_OR_ERROR(ret, "IMP_Encoder_StopRecvPic(" << encChn << ")");
+
+    if (global_video[encChn]->imp_framesource) {
+      global_video[encChn]->imp_framesource->disable();
+
+      if (global_video[encChn]->imp_encoder) {
+        global_video[encChn]->imp_encoder->deinit();
+        delete global_video[encChn]->imp_encoder;
+        global_video[encChn]->imp_encoder = nullptr;
+      }
+    }
+
     return 0;
-
-  // Proactively request an IDR to ensure SPS/PPS are emitted promptly
-  IMP_Encoder_RequestIDR(encChn);
-  LOG_DEBUG("IMP_Encoder_RequestIDR(" << encChn << ")");
-  // Also schedule a couple more IDR requests in the first seconds, just in case
-  global_video[encChn]->idr_fix = 2;
-
-  /* 'active' indicates, the thread is activly polling and grabbing images
-   * 'running' describes the runlevel of the thread, if this value is set to
-   * false the thread exits and cleanup all ressources
-   */
-  global_video[encChn]->active = true;
-  global_video[encChn]->running = true;
-  VideoWorker worker(encChn);
-  worker.run();
-
-  ret = IMP_Encoder_StopRecvPic(encChn);
-  LOG_DEBUG_OR_ERROR(ret, "IMP_Encoder_StopRecvPic(" << encChn << ")");
-
-  if (global_video[encChn]->imp_framesource) {
-    global_video[encChn]->imp_framesource->disable();
-
+  } catch (...) {
+    RuntimeGuard::logCaughtException("VideoWorker::thread_entry");
+    if (!start_notified) {
+      sh->has_started.release();
+      start_notified = true;
+    }
+    global_video[encChn]->ready = false;
+    global_video[encChn]->running = false;
+    global_video[encChn]->active = false;
     if (global_video[encChn]->imp_encoder) {
       global_video[encChn]->imp_encoder->deinit();
       delete global_video[encChn]->imp_encoder;
       global_video[encChn]->imp_encoder = nullptr;
     }
+    if (global_video[encChn]->imp_framesource) {
+      delete global_video[encChn]->imp_framesource;
+      global_video[encChn]->imp_framesource = nullptr;
+    }
+    RuntimeGuard::requestRestart(RuntimeGuard::RESTART_VIDEO,
+                                 "VideoWorker::thread_entry");
+    return nullptr;
   }
-
-  return 0;
 }

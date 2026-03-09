@@ -24,6 +24,7 @@ private:
 
   int encChn;
   std::unique_ptr<AudioReframer> reframer;
+  unsigned int reframerInputChannels = 0;
 
   // Frame accumulator for Opus
   std::vector<int16_t> frameBuffer;

@@ -3,6 +3,14 @@
 #include "WorkerUtils.hpp"
 #include <iostream>
 
+static unsigned frameDurationUs(const AudioFrame &) {
+  return 0;
+}
+
+static unsigned frameDurationUs(const H264NALUnit &nal) {
+  return nal.durationInMicroseconds;
+}
+
 // explicit instantiation
 template class IMPDeviceSource<H264NALUnit, video_stream>;
 template class IMPDeviceSource<AudioFrame, audio_stream>;
@@ -65,6 +73,11 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
 
   FrameType nal;
   if (stream->msgChannel->read(&nal)) {
+    if (fTo == nullptr || nal.data.empty()) {
+      fFrameSize = 0;
+      return;
+    }
+
     if (nal.data.size() > fMaxSize) {
       fFrameSize = fMaxSize;
       fNumTruncatedBytes = nal.data.size() - fMaxSize;
@@ -73,6 +86,7 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
     }
 
     fPresentationTime = nal.time;
+    fDurationInMicroseconds = frameDurationUs(nal);
 
     // TIMESTAMP DEBUG: Log RTP presentation time assignment
     LOG_DEBUG("RTP_TIMESTAMP_3_PRESENTATION: fPresentationTime.tv_sec="

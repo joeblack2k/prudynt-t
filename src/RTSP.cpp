@@ -1,7 +1,8 @@
 #include "RTSP.hpp"
+#include "RuntimeGuard.hpp"
 #include "BackchannelServerMediaSubsession.hpp"
-#include "GroupsockHelper.hh"
 #include "IMPBackchannel.hpp"
+#include <chrono>
 #include <iomanip>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,7 +10,7 @@
 #undef MODULE
 #define MODULE "RTSP"
 
-void RTSP::addSubsession(int chnNr, _stream &stream) {
+bool RTSP::addSubsession(int chnNr, _stream &stream) {
   LOG_DEBUG("identify stream " << chnNr);
   auto deviceSource = IMPDeviceSource<H264NALUnit, video_stream>::createNew(
       *env, chnNr, global_video[chnNr], "video/pps/sps/vps");
@@ -20,10 +21,28 @@ void RTSP::addSubsession(int chnNr, _stream &stream) {
   bool have_sps = false;
   bool have_vps = false;
   bool is_h265 = strcmp(stream.format, "H265") == 0 ? true : false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+
+  IMP_Encoder_RequestIDR(chnNr);
   // Read from the stream until we capture the SPS and PPS. Only capture VPS if
   // needed.
   while (!have_pps || !have_sps || (is_h265 && !have_vps)) {
-    H264NALUnit unit = global_video[chnNr]->msgChannel->wait_read();
+    H264NALUnit unit;
+    if (!global_video[chnNr]->msgChannel->wait_read_for(
+            &unit, std::chrono::milliseconds(250))) {
+      if (!global_video[chnNr]->ready ||
+          std::chrono::steady_clock::now() >= deadline) {
+        LOG_ERROR("Timed out waiting for SPS/PPS on channel " << chnNr
+                                                              << ", skipping RTSP subsession");
+        delete deviceSource;
+        return false;
+      }
+      IMP_Encoder_RequestIDR(chnNr);
+      continue;
+    }
+    if (unit.data.empty()) {
+      continue;
+    }
     if (is_h265) {
       uint8_t nalType =
           (unit.data[0] & 0x7E) >> 1; // H265 NAL unit type extraction
@@ -112,6 +131,7 @@ void RTSP::addSubsession(int chnNr, _stream &stream) {
   RTSPStatus::updateStreamStatus(streamName, streamInfo);
 
   delete[] url; // Free the URL string allocated by rtspURL()
+  return true;
 }
 
 void RTSP::start() {
@@ -138,21 +158,6 @@ void RTSP::start() {
   }
   OutPacketBuffer::maxSize = cfg->rtsp.out_buffer_size;
 
-  // PRUDYNT-T: Set shared timestamp base for A-V sync
-  // Generate a single timestamp base that both audio and video RTPSinks will
-  // use This eliminates the massive A-V sync differences caused by random
-  // timestamp bases
-  uint32_t sharedTimestampBase = our_random32();
-  char timestampBaseStr[16];
-  snprintf(timestampBaseStr, sizeof(timestampBaseStr), "%u",
-           sharedTimestampBase);
-  setenv("PRUDYNT_SHARED_TIMESTAMP_BASE", timestampBaseStr, 1);
-
-  char logMsg[64];
-  snprintf(logMsg, sizeof(logMsg), "Set shared RTP timestamp base: %u (0x%08x)",
-           sharedTimestampBase, sharedTimestampBase);
-  LOG_INFO(logMsg);
-
 #if defined(USE_AUDIO_STREAM_REPLICATOR)
   if (cfg->audio.input_enabled) {
     audioSource = IMPDeviceSource<AudioFrame, audio_stream>::createNew(
@@ -169,11 +174,19 @@ void RTSP::start() {
 #endif
 
   if (cfg->stream0.enabled) {
-    addSubsession(0, cfg->stream0);
+    if (global_video[0]->ready) {
+      addSubsession(0, cfg->stream0);
+    } else {
+      LOG_ERROR("Skipping RTSP stream 0 because video channel 0 is not ready");
+    }
   }
 
   if (cfg->stream1.enabled) {
-    addSubsession(1, cfg->stream1);
+    if (global_video[1]->ready) {
+      addSubsession(1, cfg->stream1);
+    } else {
+      LOG_ERROR("Skipping RTSP stream 1 because video channel 1 is not ready");
+    }
   }
 
   global_rtsp_thread_signal = 0;
@@ -211,6 +224,13 @@ void RTSP::start() {
 }
 
 void *RTSP::run(void *arg) {
-  ((RTSP *)arg)->start();
-  return nullptr;
+  try {
+    ((RTSP *)arg)->start();
+    return nullptr;
+  } catch (...) {
+    RuntimeGuard::logCaughtException("RTSP::run");
+    global_rtsp_thread_signal = 1;
+    RuntimeGuard::requestRestart(RuntimeGuard::RESTART_RTSP, "RTSP::run");
+    return nullptr;
+  }
 }

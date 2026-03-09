@@ -1,4 +1,5 @@
 #include "Motion.hpp"
+#include "RuntimeGuard.hpp"
 
 using namespace std::chrono;
 bool ignoreInitialPeriod = true;
@@ -221,6 +222,13 @@ int Motion::exit() {
 }
 
 void *Motion::run(void *arg) {
-  ((Motion *)arg)->detect();
-  return nullptr;
+  try {
+    ((Motion *)arg)->detect();
+    return nullptr;
+  } catch (...) {
+    RuntimeGuard::logCaughtException("Motion::run");
+    global_motion_thread_signal = false;
+    RuntimeGuard::requestRestart(RuntimeGuard::RESTART_VIDEO, "Motion::run");
+    return nullptr;
+  }
 }

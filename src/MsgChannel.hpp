@@ -2,6 +2,7 @@
 #define MsgChannel_hpp
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <iostream>
@@ -18,11 +19,29 @@ public:
 
   bool write(T msg) {
     std::unique_lock<std::mutex> lck(cv_mtx);
-    msg_buffer.push_front(msg);
+    msg_buffer.push_front(std::move(msg));
     if (msg_buffer.size() > buffer_size) {
       msg_buffer.pop_back();
       return false;
     }
+    write_cv.notify_all();
+    return true;
+  }
+
+  bool write_wait(T msg, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lck(cv_mtx);
+    if (buffer_size == 0) {
+      msg_buffer.push_front(std::move(msg));
+      write_cv.notify_all();
+      return true;
+    }
+
+    if (!space_cv.wait_for(lck, timeout,
+                           [&] { return msg_buffer.size() < buffer_size; })) {
+      return false;
+    }
+
+    msg_buffer.push_front(std::move(msg));
     write_cv.notify_all();
     return true;
   }
@@ -32,6 +51,7 @@ public:
     if (can_read()) {
       *out = msg_buffer.back();
       msg_buffer.pop_back();
+      space_cv.notify_one();
       return true;
     }
     return false;
@@ -44,7 +64,20 @@ public:
     };
     T val = msg_buffer.back();
     msg_buffer.pop_back();
+    space_cv.notify_one();
     return val;
+  }
+
+  bool wait_read_for(T *out, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lck(cv_mtx);
+    if (!write_cv.wait_for(lck, timeout, [&] { return can_read(); })) {
+      return false;
+    }
+
+    *out = msg_buffer.back();
+    msg_buffer.pop_back();
+    space_cv.notify_one();
+    return true;
   }
 
 private:
@@ -55,6 +88,7 @@ private:
   std::deque<T> msg_buffer;
   std::mutex cv_mtx;
   std::condition_variable write_cv;
+  std::condition_variable space_cv;
   unsigned int buffer_size;
 };
 

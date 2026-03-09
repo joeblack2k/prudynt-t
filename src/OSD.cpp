@@ -2,6 +2,7 @@
 #include "OSD.hpp"
 #include "Config.hpp"
 #include "Logger.hpp"
+#include "RuntimeGuard.hpp"
 #include "globals.hpp"
 #include <cmath>
 #include <pthread.h>
@@ -848,30 +849,39 @@ void OSD::updateDisplayEverySecond() {
 }
 
 void *OSD::thread_entry(void *arg) {
+  (void)arg;
   LOG_DEBUG("start osd update thread.");
 
-  global_osd_thread_signal = true;
-  while (global_osd_thread_signal) {
-    for (auto v : global_video) {
-      if (v != nullptr) {
-        if (v->active) {
-          if ((v->imp_encoder->osd != nullptr)) {
-            if (v->imp_encoder->osd->is_started) {
-              v->imp_encoder->osd->updateDisplayEverySecond();
-            } else {
-              if (v->imp_encoder->osd->startup_delay) {
-                v->imp_encoder->osd->startup_delay--;
+  try {
+    global_osd_thread_signal = true;
+    while (global_osd_thread_signal) {
+      for (auto v : global_video) {
+        if (v != nullptr) {
+          if (v->active) {
+            if ((v->imp_encoder->osd != nullptr)) {
+              if (v->imp_encoder->osd->is_started) {
+                v->imp_encoder->osd->updateDisplayEverySecond();
               } else {
-                v->imp_encoder->osd->start();
+                if (v->imp_encoder->osd->startup_delay) {
+                  v->imp_encoder->osd->startup_delay--;
+                } else {
+                  v->imp_encoder->osd->start();
+                }
               }
             }
           }
         }
       }
+      usleep(THREAD_SLEEP);
     }
-    usleep(THREAD_SLEEP);
-  }
 
-  LOG_DEBUG("exit osd update thread.");
-  return 0;
+    LOG_DEBUG("exit osd update thread.");
+    return 0;
+  } catch (...) {
+    RuntimeGuard::logCaughtException("OSD::thread_entry");
+    global_osd_thread_signal = false;
+    RuntimeGuard::requestRestart(RuntimeGuard::RESTART_VIDEO,
+                                 "OSD::thread_entry");
+    return nullptr;
+  }
 }
