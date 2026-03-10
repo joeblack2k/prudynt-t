@@ -72,20 +72,35 @@ void AudioWorker::process_audio_frame_direct(IMPAudioFrame &frame) {
 
   if (!af.data.empty() && global_audio[encChn]->hasDataCallback &&
       (global_video[0]->hasDataCallback || global_video[1]->hasDataCallback)) {
-    if (!global_audio[encChn]->msgChannel->write(af)) {
+    const size_t audio_size = af.data.size();
+    const bool queued_without_drop =
+        global_audio[encChn]->msgChannel->write_wait_drop_oldest(
+            std::move(af), std::chrono::milliseconds(5));
+    (void)audio_size;
+    if (!queued_without_drop) {
+      static size_t drop_count = 0;
+      static auto last_warn = std::chrono::steady_clock::time_point{};
+      drop_count++;
+      const auto now = std::chrono::steady_clock::now();
+      if (last_warn == std::chrono::steady_clock::time_point{} ||
+          now - last_warn >= std::chrono::seconds(1)) {
 #if defined(USE_AUDIO_STREAM_REPLICATOR)
-      LOG_DDEBUG("audio encChn:" << encChn << ", size:" << af.data.size()
-                                 << " clogged!");
+        LOG_DDEBUG("audio encChn:" << encChn << ", dropped " << drop_count
+                                   << " frame(s) in the last interval"
+                                   << ", last size:" << audio_size);
 #else
-      LOG_ERROR("audio encChn:" << encChn << ", size:" << af.data.size()
-                                << " clogged!");
+        LOG_ERROR("audio encChn:" << encChn << ", dropped " << drop_count
+                                  << " frame(s) in the last interval"
+                                  << ", last size:" << audio_size);
 #endif
-    } else {
-      std::unique_lock<std::mutex> lock_stream{
-          global_audio[encChn]->onDataCallbackLock};
-      if (global_audio[encChn]->onDataCallback)
-        global_audio[encChn]->onDataCallback();
+        drop_count = 0;
+        last_warn = now;
+      }
     }
+    std::unique_lock<std::mutex> lock_stream{
+        global_audio[encChn]->onDataCallbackLock};
+    if (global_audio[encChn]->onDataCallback)
+      global_audio[encChn]->onDataCallback();
   }
 
   if (global_audio[encChn]->imp_audio->format != IMPAudioFormat::PCM &&

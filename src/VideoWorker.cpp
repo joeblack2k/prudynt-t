@@ -31,7 +31,8 @@ void VideoWorker::run() {
   unsigned long long ms = 0;
   bool run_for_jpeg = false;
   int64_t last_frame_timestamp_us = -1;
-  auto last_congestion_idr_request = std::chrono::steady_clock::time_point{};
+  size_t congestion_drop_count = 0;
+  auto last_congestion_warn = std::chrono::steady_clock::time_point{};
 
   while (global_video[encChn]->running) {
     /* bool helper to check if this is the active jpeg channel and a jpeg is
@@ -149,29 +150,32 @@ void VideoWorker::run() {
 
             if (global_video[encChn]->idr == true) {
               const size_t nalu_size = nalu.data.size();
-              if (!global_video[encChn]->msgChannel->write(std::move(nalu))) {
-                // Queue overflow: oldest buffered NAL was dropped to keep the
-                // newest data flowing. Avoid forcing IDR on every overflow,
-                // because that can amplify congestion and decoder errors.
-                LOG_WARN("video channel:" << encChn << ", package:" << i
-                                          << " of " << stream.packCount
-                                          << ", packageSize:" << nalu_size
-                                          << ". sink congested, dropped oldest "
-                                             "queued NAL");
-
+              const bool queued_without_drop =
+                  global_video[encChn]->msgChannel->write_wait_drop_oldest(
+                      std::move(nalu), std::chrono::milliseconds(5));
+              if (!queued_without_drop) {
+                congestion_drop_count++;
                 const auto now = std::chrono::steady_clock::now();
-                if (last_congestion_idr_request == std::chrono::steady_clock::time_point{} ||
-                    now - last_congestion_idr_request >=
-                        std::chrono::seconds(1)) {
-                  IMP_Encoder_RequestIDR(encChn);
-                  last_congestion_idr_request = now;
+                if (last_congestion_warn ==
+                        std::chrono::steady_clock::time_point{} ||
+                    now - last_congestion_warn >= std::chrono::seconds(1)) {
+                  LOG_WARN("video channel:" << encChn
+                                            << ". sink congested, dropped "
+                                            << congestion_drop_count
+                                            << " NAL(s) in the last interval"
+                                            << ", last package:" << i << " of "
+                                            << stream.packCount
+                                            << ", packageSize:" << nalu_size);
+                  congestion_drop_count = 0;
+                  last_congestion_warn = now;
                 }
-              } else {
-                std::unique_lock<std::mutex> lock_stream{
-                    global_video[encChn]->onDataCallbackLock};
-                if (global_video[encChn]->onDataCallback)
-                  global_video[encChn]->onDataCallback();
               }
+              // Always notify reader when new data is available, even after
+              // overflow recovery with oldest-drop.
+              std::unique_lock<std::mutex> lock_stream{
+                  global_video[encChn]->onDataCallbackLock};
+              if (global_video[encChn]->onDataCallback)
+                global_video[encChn]->onDataCallback();
             }
 #if defined(USE_AUDIO_STREAM_REPLICATOR)
             /* Since the audio stream is permanently in use by the stream

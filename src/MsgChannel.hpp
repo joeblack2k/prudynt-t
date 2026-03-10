@@ -22,6 +22,8 @@ public:
     msg_buffer.push_front(std::move(msg));
     if (msg_buffer.size() > buffer_size) {
       msg_buffer.pop_back();
+      // Still notify readers: newest data was enqueued and oldest dropped.
+      write_cv.notify_all();
       return false;
     }
     write_cv.notify_all();
@@ -38,6 +40,32 @@ public:
 
     if (!space_cv.wait_for(lck, timeout,
                            [&] { return msg_buffer.size() < buffer_size; })) {
+      return false;
+    }
+
+    msg_buffer.push_front(std::move(msg));
+    write_cv.notify_all();
+    return true;
+  }
+
+  // Try to wait briefly for queue space. If still full, drop the oldest entry
+  // and enqueue the newest message to keep latency bounded.
+  // Returns false when an oldest entry had to be dropped.
+  bool write_wait_drop_oldest(T msg, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lck(cv_mtx);
+    if (buffer_size == 0) {
+      msg_buffer.push_front(std::move(msg));
+      write_cv.notify_all();
+      return true;
+    }
+
+    if (!space_cv.wait_for(lck, timeout,
+                           [&] { return msg_buffer.size() < buffer_size; })) {
+      if (!msg_buffer.empty()) {
+        msg_buffer.pop_back();
+      }
+      msg_buffer.push_front(std::move(msg));
+      write_cv.notify_all();
       return false;
     }
 

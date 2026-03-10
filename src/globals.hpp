@@ -19,7 +19,7 @@
 #include "IMPFramesource.hpp"
 #include "MsgChannel.hpp"
 
-#define MSG_CHANNEL_SIZE 256
+#define MSG_CHANNEL_SIZE 512
 #define NUM_AUDIO_CHANNELS 1
 #define NUM_VIDEO_CHANNELS 2
 
