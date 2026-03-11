@@ -89,7 +89,7 @@ bool RTSP::addSubsession(int chnNr, _stream &stream) {
 #if defined(AUDIO_SUPPORT)
   if (cfg->audio.input_enabled && stream.audio_enabled) {
     IMPAudioServerMediaSubsession *audioSub =
-        IMPAudioServerMediaSubsession::createNew(*env, 0);
+        IMPAudioServerMediaSubsession::createNew(*env, 0, chnNr);
     sms->addSubsession(audioSub);
     LOG_INFO("Audio stream " << chnNr << " added to session");
   }

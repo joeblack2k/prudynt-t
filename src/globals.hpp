@@ -96,6 +96,7 @@ struct audio_stream {
   std::mutex onDataCallbackLock; // protects onDataCallback from deallocation
   std::condition_variable should_grab_frames;
   std::binary_semaphore is_activated{0};
+  std::atomic<int> clockVideoChn;
 
   StreamReplicator *streamReplicator = nullptr;
 
@@ -103,7 +104,7 @@ struct audio_stream {
       : devId(devId), aiChn(aiChn), aeChn(aeChn), running(false),
         imp_audio(nullptr),
         msgChannel(std::make_shared<MsgChannel<AudioFrame>>(30)),
-        onDataCallback{nullptr}, hasDataCallback{false} {
+        onDataCallback{nullptr}, hasDataCallback{false}, clockVideoChn{0} {
   }
 };
 

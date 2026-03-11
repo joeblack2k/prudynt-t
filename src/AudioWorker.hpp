@@ -5,7 +5,6 @@
 #include "IMPAudio.hpp"
 
 #include <atomic>
-#include <deque>
 #include <memory>
 #include <vector>
 
@@ -39,8 +38,7 @@ private:
   // Diagnostics / metrics
   std::atomic<uint32_t> bufferDropCount{0};
 
-  std::deque<int64_t> aacPendingTimestampsUs;
-  int64_t aacNextInputTimestampUs = 0;
+  int64_t lastAacPacketTimestampUs = 0;
 };
 
 #endif // AUDIO_SUPPORT

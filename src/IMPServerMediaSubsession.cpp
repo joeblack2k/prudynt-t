@@ -5,6 +5,7 @@
 #include "H264VideoStreamDiscreteFramer.hh"
 #include "H265VideoRTPSink.hh"
 #include "H265VideoStreamDiscreteFramer.hh"
+#include "IMPEncoder.hpp"
 #include "IMPDeviceSource.hpp"
 #include <iostream>
 #include <memory>
@@ -38,6 +39,17 @@ IMPServerMediaSubsession::createNewStreamSource(unsigned clientSessionId,
                                                 unsigned &estBitrate) {
   LOG_DEBUG("Create Stream Source. ");
   estBitrate = cfg->rtsp.est_bitrate; // The expected bitrate?
+
+  // Reused live555 sources keep the video queue alive between client sessions.
+  // Drop any stale NAL backlog so a new RTSP PLAY always starts on a fresh
+  // IDR-driven timeline instead of replaying older packets with future PTS.
+  global_video[encChn]->msgChannel->clear();
+  global_video[encChn]->sync_required.store(true, std::memory_order_relaxed);
+  global_video[encChn]->idr = false;
+  global_video[encChn]->latestFrameTimestampUs.store(0,
+                                                     std::memory_order_relaxed);
+  IMP_Encoder_RequestIDR(encChn);
+  IMPEncoder::flush(encChn);
 
   auto imp = IMPDeviceSource<H264NALUnit, video_stream>::createNew(
       envir(), encChn, global_video[encChn], "video");

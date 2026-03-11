@@ -13,6 +13,31 @@
 
 #if defined(AUDIO_SUPPORT)
 
+namespace {
+int64_t nextAudioPacketTimestampUs(int encChn, int64_t rawTimestampUs,
+                                   int64_t lastPacketTimestampUs,
+                                   int64_t frameDurationUs) {
+  int64_t candidateTimestampUs = rawTimestampUs;
+  if (candidateTimestampUs <= 0) {
+    candidateTimestampUs = TimestampManager::getInstance().getTimestampUs();
+  }
+
+  if (lastPacketTimestampUs > 0 && frameDurationUs > 0) {
+    const int64_t expectedTimestampUs = lastPacketTimestampUs + frameDurationUs;
+    if (candidateTimestampUs < expectedTimestampUs) {
+      LOG_WARN("AudioWorker clamping backwards AAC timestamp on channel "
+               << encChn << " raw_ts_us=" << rawTimestampUs
+               << " expected_ts_us=" << expectedTimestampUs
+               << " last_ts_us=" << lastPacketTimestampUs);
+      candidateTimestampUs = expectedTimestampUs;
+    }
+  }
+
+  return candidateTimestampUs;
+}
+
+} // namespace
+
 AudioWorker::AudioWorker(int chn) : encChn(chn) {
   LOG_DEBUG("AudioWorker created for channel " << encChn);
 }
@@ -35,9 +60,6 @@ void AudioWorker::process_audio_frame_direct(IMPAudioFrame &frame) {
       (sampleRate > 0 && samplesPerChannel > 0)
           ? (static_cast<int64_t>(samplesPerChannel) * 1000000LL) / sampleRate
           : 0;
-  const bool useAacSampleClock =
-      global_audio[encChn]->imp_audio->format == IMPAudioFormat::AAC &&
-      frameDurationUs > 0;
 
   IMPAudioStream stream{};
   bool streamAcquired = false;
@@ -47,59 +69,6 @@ void AudioWorker::process_audio_frame_direct(IMPAudioFrame &frame) {
                                       << global_audio[encChn]->aeChn
                                       << ") failed");
     } else {
-      if (useAacSampleClock) {
-        const int64_t systemTimestampUs =
-            TimestampManager::getInstance().getTimestampUs();
-        const int64_t videoTimestampUs =
-            global_video[0] != nullptr
-                ? global_video[0]->latestFrameTimestampUs.load(
-                      std::memory_order_relaxed)
-                : 0;
-        int64_t rawTimestampUs =
-            videoTimestampUs > 0 ? videoTimestampUs : systemTimestampUs;
-        if (frame.timeStamp > 0) {
-          const int64_t frameTimestampUs =
-              TimestampManager::getInstance().normalizeTimestampUs(
-                  static_cast<int64_t>(frame.timeStamp));
-          constexpr int64_t kAudioClockMismatchThresholdUs = 250000;
-          if (std::llabs(frameTimestampUs - rawTimestampUs) <=
-              kAudioClockMismatchThresholdUs) {
-            rawTimestampUs = frameTimestampUs;
-          } else {
-            LOG_WARN("AudioWorker ignoring divergent audio frame timestamp on "
-                     "channel "
-                     << encChn << " frame_ts_us=" << frameTimestampUs
-                     << " video_ts_us=" << videoTimestampUs
-                     << " system_ts_us=" << systemTimestampUs);
-          }
-        }
-        constexpr int64_t kAacClockResyncThresholdUs = 250000;
-
-        if (aacNextInputTimestampUs <= 0 ||
-            std::llabs(rawTimestampUs - aacNextInputTimestampUs) >
-                kAacClockResyncThresholdUs) {
-          if (aacNextInputTimestampUs > 0) {
-            LOG_INFO("AudioWorker resyncing AAC sample clock on channel "
-                     << encChn << " raw_ts_us=" << rawTimestampUs
-                     << " expected_ts_us=" << aacNextInputTimestampUs
-                     << " pending_frames=" << aacPendingTimestampsUs.size());
-          }
-          aacPendingTimestampsUs.clear();
-          aacNextInputTimestampUs = rawTimestampUs;
-        }
-
-        if (aacNextInputTimestampUs <= 0) {
-          aacNextInputTimestampUs = rawTimestampUs;
-        }
-
-        aacPendingTimestampsUs.push_back(aacNextInputTimestampUs);
-        LOG_DEBUG("AUDIO_TIMESTAMP_AAC_INPUT: ts_us="
-                  << aacNextInputTimestampUs
-                  << " frame_duration_us=" << frameDurationUs
-                  << " pending_frames=" << aacPendingTimestampsUs.size());
-        aacNextInputTimestampUs += frameDurationUs;
-      }
-
       if (IMP_AENC_PollingStream(global_audio[encChn]->aeChn,
                                       cfg->general.imp_polling_timeout) != 0) {
         LOG_ERROR("IMP_AENC_PollingStream(" << global_audio[encChn]->devId
@@ -126,15 +95,22 @@ void AudioWorker::process_audio_frame_direct(IMPAudioFrame &frame) {
 
   struct timeval encoder_time;
   bool haveEncoderTime = false;
-  if (useAacSampleClock && !af.data.empty() && !aacPendingTimestampsUs.empty()) {
-    const int64_t packetTimestampUs = aacPendingTimestampsUs.front();
-    aacPendingTimestampsUs.pop_front();
+  if (global_audio[encChn]->imp_audio->format == IMPAudioFormat::AAC &&
+      !af.data.empty() && frameDurationUs > 0) {
+    const int64_t rawTimestampUs =
+        frame.timeStamp > 0
+            ? static_cast<int64_t>(TimestampManager::getInstance()
+                                       .normalizeTimestampUs(frame.timeStamp))
+            : 0;
+    const int64_t packetTimestampUs = nextAudioPacketTimestampUs(
+        encChn, rawTimestampUs, lastAacPacketTimestampUs, frameDurationUs);
     encoder_time.tv_sec = packetTimestampUs / 1000000;
     encoder_time.tv_usec = packetTimestampUs % 1000000;
     haveEncoderTime = true;
+    lastAacPacketTimestampUs = packetTimestampUs;
     LOG_DEBUG("AUDIO_TIMESTAMP_AAC_OUTPUT: ts_us="
-              << packetTimestampUs << " pending_frames="
-              << aacPendingTimestampsUs.size());
+              << packetTimestampUs << " duration_us=" << frameDurationUs
+              << " raw_ts_us=" << rawTimestampUs);
   }
 
   if (!haveEncoderTime && frame.timeStamp > 0) {
@@ -184,9 +160,10 @@ void AudioWorker::process_audio_frame_direct(IMPAudioFrame &frame) {
         global_audio[encChn]->onDataCallbackLock};
     if (global_audio[encChn]->onDataCallback)
       global_audio[encChn]->onDataCallback();
-  } else if (useAacSampleClock && streamAcquired && af.data.empty()) {
-    LOG_DEBUG("AUDIO_TIMESTAMP_AAC_BUFFERED: pending_frames="
-              << aacPendingTimestampsUs.size());
+  } else if (global_audio[encChn]->imp_audio->format == IMPAudioFormat::AAC &&
+             streamAcquired && af.data.empty()) {
+    LOG_DEBUG("AUDIO_TIMESTAMP_AAC_BUFFERED: last_packet_ts_us="
+              << lastAacPacketTimestampUs);
   }
 
   if (streamAcquired &&
@@ -517,8 +494,7 @@ void AudioWorker::run() {
     } else if (cfg->audio.input_enabled && !global_restart) {
       std::unique_lock<std::mutex> lock_stream{mutex_main};
       global_audio[encChn]->active = false;
-      aacPendingTimestampsUs.clear();
-      aacNextInputTimestampUs = 0;
+      lastAacPacketTimestampUs = 0;
       LOG_DDEBUG("AUDIO LOCK");
 
       /* Since the audio stream is permanently in use by the stream replicator,

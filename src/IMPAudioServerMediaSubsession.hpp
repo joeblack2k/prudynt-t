@@ -6,10 +6,12 @@
 class IMPAudioServerMediaSubsession : public OnDemandServerMediaSubsession {
 public:
   static IMPAudioServerMediaSubsession *createNew(UsageEnvironment &env,
-                                                  int audioChn);
+                                                  int audioChn,
+                                                  int videoChn);
 
 protected:
-  IMPAudioServerMediaSubsession(UsageEnvironment &env, int audioChn);
+  IMPAudioServerMediaSubsession(UsageEnvironment &env, int audioChn,
+                                int videoChn);
   virtual ~IMPAudioServerMediaSubsession();
 
   virtual FramedSource *createNewStreamSource(unsigned clientSessionId,
@@ -30,6 +32,7 @@ protected:
 
 private:
   int audioChn;
+  int videoChn;
   char *fAuxSDPLine = nullptr;
 };
 

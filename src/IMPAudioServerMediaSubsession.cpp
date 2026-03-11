@@ -10,13 +10,15 @@
 #include <cstring>
 
 IMPAudioServerMediaSubsession *
-IMPAudioServerMediaSubsession::createNew(UsageEnvironment &env, int audioChn) {
-  return new IMPAudioServerMediaSubsession(env, audioChn);
+IMPAudioServerMediaSubsession::createNew(UsageEnvironment &env, int audioChn,
+                                         int videoChn) {
+  return new IMPAudioServerMediaSubsession(env, audioChn, videoChn);
 }
 
 IMPAudioServerMediaSubsession::IMPAudioServerMediaSubsession(
-    UsageEnvironment &env, int audioChn)
-    : OnDemandServerMediaSubsession(env, true), audioChn(audioChn) {
+    UsageEnvironment &env, int audioChn, int videoChn)
+    : OnDemandServerMediaSubsession(env, true), audioChn(audioChn),
+      videoChn(videoChn) {
   LOG_INFO("IMPAudioServerMediaSubsession init");
 }
 
@@ -117,6 +119,8 @@ void IMPAudioServerMediaSubsession::startStream(
     ServerRequestAlternativeByteHandler *serverRequestAlternativeByteHandler,
     void *serverRequestAlternativeByteHandlerClientData) {
   global_audio[audioChn]->msgChannel->clear();
+  global_audio[audioChn]->clockVideoChn.store(videoChn,
+                                              std::memory_order_relaxed);
   global_audio[audioChn]->should_grab_frames.notify_one();
   OnDemandServerMediaSubsession::startStream(
       clientSessionId, streamToken, rtcpRRHandler, rtcpRRHandlerClientData,
