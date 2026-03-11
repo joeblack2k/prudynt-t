@@ -17,6 +17,12 @@ protected:
   virtual RTPSink *createNewRTPSink(Groupsock *rtpGroupsock,
                                     unsigned char rtpPayloadTypeIfDynamic,
                                     FramedSource *inputSource);
+  virtual void startStream(
+      unsigned clientSessionId, void *streamToken, TaskFunc *rtcpRRHandler,
+      void *rtcpRRHandlerClientData, unsigned short &rtpSeqNum,
+      unsigned &rtpTimestamp,
+      ServerRequestAlternativeByteHandler *serverRequestAlternativeByteHandler,
+      void *serverRequestAlternativeByteHandlerClientData);
 
 protected:
   virtual char const *getAuxSDPLine(RTPSink *rtpSink,

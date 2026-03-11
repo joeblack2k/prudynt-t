@@ -1,7 +1,15 @@
 #!/bin/bash
 set -e
-#: "${PRUDYNT_CROSS:=ccache mipsel-linux-}"
-: "${PRUDYNT_CROSS:=/home/paul/output/wyze_cam3_t31x_gc2053_rtl8189ftv/host/bin/mipsel-linux-}"
+if [[ -z "${PRUDYNT_CROSS:-}" ]]; then
+	if [[ -x /opt/mipsel-thingino-linux-musl_sdk-buildroot/bin/mipsel-linux-gcc ]]; then
+		PRUDYNT_CROSS=/opt/mipsel-thingino-linux-musl_sdk-buildroot/bin/mipsel-linux-
+	elif command -v mipsel-linux-gcc >/dev/null 2>&1; then
+		PRUDYNT_CROSS=mipsel-linux-
+	else
+		echo "ERROR: unable to locate mipsel toolchain; set PRUDYNT_CROSS explicitly" >&2
+		exit 1
+	fi
+fi
 TOP=$(pwd)
 
 prudynt() {

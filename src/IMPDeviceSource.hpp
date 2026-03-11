@@ -1,6 +1,7 @@
 #ifndef IMPDeviceSource_hpp
 #define IMPDeviceSource_hpp
 
+#include "AccessUnitBoundarySource.hh"
 #include "FramedSource.hh"
 #include "globals.hpp"
 #include <condition_variable>
@@ -8,7 +9,7 @@
 #include <queue>
 
 template <typename FrameType, typename Stream>
-class IMPDeviceSource : public FramedSource {
+class IMPDeviceSource : public FramedSource, public AccessUnitBoundarySource {
 public:
   static IMPDeviceSource *createNew(UsageEnvironment &env, int encChn,
                                     std::shared_ptr<Stream> stream,
@@ -22,7 +23,10 @@ public:
   IMPDeviceSource(UsageEnvironment &env, int encChn,
                   std::shared_ptr<Stream> stream, const char *name);
   virtual ~IMPDeviceSource();
-
+  bool lastFrameEndsAccessUnit() const override {
+    return lastDeliveredEndsAccessUnit;
+  }
+  void suspend() { deinit(); }
 private:
   virtual void doGetNextFrame() override;
   static void deliverFrame0(void *clientData);
@@ -32,6 +36,8 @@ private:
   std::shared_ptr<Stream> stream;
   std::string name; // for printing
   EventTriggerId eventTriggerId;
+  bool deinitialized{false};
+  bool lastDeliveredEndsAccessUnit{false};
 };
 
 #endif

@@ -110,19 +110,29 @@ namespace RuntimeGuard {
 void installProcessGuards() {
   std::signal(SIGPIPE, SIG_IGN);
 
-  struct sigaction action {};
-  action.sa_handler = fatal_signal_handler;
-  sigemptyset(&action.sa_mask);
-  action.sa_flags = 0;
+  const char *disableFatalSignalHandler =
+      std::getenv("PRUDYNT_DISABLE_FATAL_SIGNAL_HANDLER");
+  const bool installFatalSignalHandler =
+      disableFatalSignalHandler == nullptr ||
+      disableFatalSignalHandler[0] == '\0' ||
+      disableFatalSignalHandler[0] == '0';
 
-  for (const int signo : kFatalSignals) {
-    if (sigaction(signo, &action, nullptr) != 0) {
-      LOG_WARN("Unable to install fatal signal handler for signal " << signo);
+  if (installFatalSignalHandler) {
+    struct sigaction action {};
+    action.sa_handler = fatal_signal_handler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+
+    for (const int signo : kFatalSignals) {
+      if (sigaction(signo, &action, nullptr) != 0) {
+        LOG_WARN("Unable to install fatal signal handler for signal " << signo);
+      }
     }
   }
 
   std::set_terminate(terminate_handler);
-  LOG_INFO("Runtime guards active: SIGPIPE ignored, fatal signal handlers installed");
+  LOG_INFO("Runtime guards active: SIGPIPE ignored, fatal signal handlers "
+           << (installFatalSignalHandler ? "installed" : "disabled by env"));
 }
 
 void logCaughtException(const char *context) noexcept {

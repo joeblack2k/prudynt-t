@@ -110,6 +110,20 @@ RTPSink *IMPAudioServerMediaSubsession::createNewRTPSink(
       /* numChannels */ sdpChannels, allowMultipleFramesPerPacket);
 }
 
+void IMPAudioServerMediaSubsession::startStream(
+    unsigned clientSessionId, void *streamToken, TaskFunc *rtcpRRHandler,
+    void *rtcpRRHandlerClientData, unsigned short &rtpSeqNum,
+    unsigned &rtpTimestamp,
+    ServerRequestAlternativeByteHandler *serverRequestAlternativeByteHandler,
+    void *serverRequestAlternativeByteHandlerClientData) {
+  global_audio[audioChn]->msgChannel->clear();
+  global_audio[audioChn]->should_grab_frames.notify_one();
+  OnDemandServerMediaSubsession::startStream(
+      clientSessionId, streamToken, rtcpRRHandler, rtcpRRHandlerClientData,
+      rtpSeqNum, rtpTimestamp, serverRequestAlternativeByteHandler,
+      serverRequestAlternativeByteHandlerClientData);
+}
+
 char const *
 IMPAudioServerMediaSubsession::getAuxSDPLine(RTPSink *rtpSink,
                                              FramedSource *inputSource) {

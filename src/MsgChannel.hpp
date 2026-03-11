@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -74,6 +75,37 @@ public:
     return true;
   }
 
+  template <typename InputIt>
+  bool write_batch_wait_all(InputIt begin, InputIt end,
+                            std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lck(cv_mtx);
+    const size_t count = static_cast<size_t>(std::distance(begin, end));
+
+    if (buffer_size == 0) {
+      for (auto it = begin; it != end; ++it) {
+        msg_buffer.push_front(std::move(*it));
+      }
+      write_cv.notify_all();
+      return true;
+    }
+
+    if (count > buffer_size) {
+      return false;
+    }
+
+    if (!space_cv.wait_for(lck, timeout, [&] {
+          return msg_buffer.size() + count <= buffer_size;
+        })) {
+      return false;
+    }
+
+    for (auto it = begin; it != end; ++it) {
+      msg_buffer.push_front(std::move(*it));
+    }
+    write_cv.notify_all();
+    return true;
+  }
+
   bool read(T *out) {
     std::unique_lock<std::mutex> lck(cv_mtx);
     if (can_read()) {
@@ -106,6 +138,23 @@ public:
     msg_buffer.pop_back();
     space_cv.notify_one();
     return true;
+  }
+
+  size_t clear() {
+    std::unique_lock<std::mutex> lck(cv_mtx);
+    const size_t dropped = msg_buffer.size();
+    msg_buffer.clear();
+    space_cv.notify_all();
+    return dropped;
+  }
+
+  size_t size() {
+    std::unique_lock<std::mutex> lck(cv_mtx);
+    return msg_buffer.size();
+  }
+
+  size_t capacity() const {
+    return buffer_size;
   }
 
 private:

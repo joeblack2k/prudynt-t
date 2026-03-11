@@ -31,6 +31,7 @@ extern std::mutex
 struct AudioFrame {
   std::vector<uint8_t> data;
   struct timeval time;
+  unsigned durationInMicroseconds{0};
 };
 
 struct H264NALUnit {
@@ -122,6 +123,9 @@ struct video_stream {
   std::function<void(void)> onDataCallback;
   bool run_for_jpeg;                 // see comment in audio_stream
   std::atomic<bool> hasDataCallback; // see comment in audio_stream
+  std::atomic<bool> sync_required;
+  std::atomic<bool> bootstrap_capture_active;
+  std::atomic<int64_t> latestFrameTimestampUs;
   std::mutex onDataCallbackLock; // protects onDataCallback from deallocation
   std::condition_variable should_grab_frames;
   std::binary_semaphore is_activated{0};
@@ -130,7 +134,9 @@ struct video_stream {
       : encChn(encChn), stream(stream), name(name), running(false), idr(false),
         idr_fix(0), ready(false), imp_encoder(nullptr), imp_framesource(nullptr),
         msgChannel(std::make_shared<MsgChannel<H264NALUnit>>(MSG_CHANNEL_SIZE)),
-        onDataCallback(nullptr), run_for_jpeg{false}, hasDataCallback{false} {
+        onDataCallback(nullptr), run_for_jpeg{false}, hasDataCallback{false},
+        sync_required{true}, bootstrap_capture_active{false},
+        latestFrameTimestampUs{0} {
   }
 };
 

@@ -44,9 +44,9 @@ IMPServerMediaSubsession::createNewStreamSource(unsigned clientSessionId,
   // Here we need to decide based on the format whether to use H264 or H265
   // framer
   if (vps) {
-    return H265VideoStreamDiscreteFramer::createNew(envir(), imp, false, false);
+    return H265VideoStreamDiscreteFramer::createNew(envir(), imp, false, true);
   } else { // Let's assume the default is H264 if not H265
-    return H264VideoStreamDiscreteFramer::createNew(envir(), imp, false, false);
+    return H264VideoStreamDiscreteFramer::createNew(envir(), imp, false, true);
   }
 }
 

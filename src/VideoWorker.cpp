@@ -14,6 +14,106 @@
 #undef MODULE
 #define MODULE "VideoWorker"
 
+namespace {
+
+bool isH265Stream(const video_stream *stream) {
+  return strcmp(stream->stream->format, "H265") == 0;
+}
+
+bool isH264BootstrapFrame(bool hasSps, bool hasPps, bool hasIdr) {
+  return hasSps && hasPps && hasIdr;
+}
+
+bool isH265BootstrapFrame(bool hasVps, bool hasSps, bool hasPps, bool hasIdr) {
+  return hasVps && hasSps && hasPps && hasIdr;
+}
+
+bool isH265IdrType(int nalType) {
+  return nalType == 19 || nalType == 20 || nalType == 21;
+}
+
+H264NALUnit cloneParameterSetForFrame(const H264NALUnit &parameterSet,
+                                      const struct timeval &frameTime) {
+  H264NALUnit injected = parameterSet;
+  injected.time = frameTime;
+  injected.durationInMicroseconds = 0;
+  injected.endsAccessUnit = false;
+  return injected;
+}
+
+int64_t sanitizeFrameTimestampUs(int chn, int64_t rawTimestampUs,
+                                 int64_t lastTimestampUs,
+                                 unsigned frameDurationUs) {
+  static auto lastWarnAt = std::chrono::steady_clock::time_point{};
+
+  if (rawTimestampUs < 0) {
+    return rawTimestampUs;
+  }
+
+  if (lastTimestampUs < 0 || frameDurationUs == 0) {
+    return rawTimestampUs;
+  }
+
+  const int64_t expectedTimestampUs =
+      lastTimestampUs + static_cast<int64_t>(frameDurationUs);
+  const int64_t minAcceptedDeltaUs =
+      std::max<int64_t>(1, static_cast<int64_t>(frameDurationUs) / 2);
+  const int64_t maxAcceptedDeltaUs =
+      static_cast<int64_t>(frameDurationUs) * 3;
+  const int64_t rawDeltaUs = rawTimestampUs - lastTimestampUs;
+
+  if (rawDeltaUs < minAcceptedDeltaUs || rawDeltaUs > maxAcceptedDeltaUs) {
+    const auto now = std::chrono::steady_clock::now();
+    if (lastWarnAt == std::chrono::steady_clock::time_point{} ||
+        now - lastWarnAt >= std::chrono::seconds(2)) {
+      LOG_WARN("video channel:" << chn
+                                << ". correcting timestamp jitter"
+                                << " raw_delta_us=" << rawDeltaUs
+                                << " expected_delta_us=" << frameDurationUs
+                                << " raw_ts_us=" << rawTimestampUs
+                                << " corrected_ts_us="
+                                << expectedTimestampUs);
+      lastWarnAt = now;
+    }
+    return expectedTimestampUs;
+  }
+
+  return rawTimestampUs;
+}
+
+int64_t nextFrameTimestampUs(int chn, int64_t rawTimestampUs,
+                             int64_t lastTimestampUs,
+                             unsigned frameDurationUs) {
+  const int64_t nowTimestampUs = static_cast<int64_t>(
+      TimestampManager::getInstance().getTimestampUs());
+
+  if (lastTimestampUs < 0) {
+    if (rawTimestampUs >= 0) {
+      return std::max(rawTimestampUs, nowTimestampUs);
+    }
+    return nowTimestampUs;
+  }
+
+  const int64_t expectedTimestampUs =
+      lastTimestampUs + static_cast<int64_t>(frameDurationUs);
+  int64_t candidateTimestampUs = nowTimestampUs;
+
+  if (rawTimestampUs >= 0) {
+    candidateTimestampUs = sanitizeFrameTimestampUs(
+        chn, rawTimestampUs, lastTimestampUs, frameDurationUs);
+  }
+
+  // Keep the RTSP/RTP timeline strictly monotonic even when the encoder's
+  // pack timestamp stalls or jumps backwards on this camera.
+  if (candidateTimestampUs < expectedTimestampUs) {
+    candidateTimestampUs = expectedTimestampUs;
+  }
+
+  return candidateTimestampUs;
+}
+
+} // namespace
+
 VideoWorker::VideoWorker(int chn) : encChn(chn) {
   LOG_DEBUG("VideoWorker created for channel " << encChn);
 }
@@ -33,8 +133,15 @@ void VideoWorker::run() {
   int64_t last_frame_timestamp_us = -1;
   size_t congestion_drop_count = 0;
   auto last_congestion_warn = std::chrono::steady_clock::time_point{};
+  auto last_resync_request = std::chrono::steady_clock::time_point{};
+  H264NALUnit cachedSps;
+  H264NALUnit cachedPps;
+  H264NALUnit cachedVps;
 
   while (global_video[encChn]->running) {
+    const bool bootstrap_capture_active =
+        global_video[encChn]->bootstrap_capture_active.load(
+            std::memory_order_relaxed);
     /* bool helper to check if this is the active jpeg channel and a jpeg is
      * requested while the channel is inactive
      */
@@ -45,7 +152,8 @@ void VideoWorker::run() {
      * 1. a client is connected (hasDataCallback)
      * 2. a jpeg is requested
      */
-    if (global_video[encChn]->hasDataCallback || run_for_jpeg) {
+    if (global_video[encChn]->hasDataCallback || run_for_jpeg ||
+        bootstrap_capture_active) {
       if (IMP_Encoder_PollingStream(encChn, cfg->general.imp_polling_timeout) ==
           0) {
         IMPEncoderStream stream;
@@ -59,7 +167,7 @@ void VideoWorker::run() {
         // for every NAL that belongs to this encoded frame. This keeps video
         // timestamps aligned to the hardware encoder timeline instead of the
         // wall-clock moment when we happened to poll the frame.
-        int64_t frame_timestamp =
+        int64_t raw_frame_timestamp =
             (stream.packCount > 0)
                 ? static_cast<int64_t>(TimestampManager::getInstance()
                                            .normalizeTimestampUs(stream.pack[0]
@@ -71,20 +179,12 @@ void VideoWorker::run() {
               1000000 / static_cast<unsigned>(global_video[encChn]->stream->fps);
         }
 
-        if (frame_timestamp < 0) {
-          frame_timestamp = TimestampManager::getInstance().getTimestampUs();
-        }
-
-        if (last_frame_timestamp_us >= 0 &&
-            frame_timestamp <= last_frame_timestamp_us) {
-          int64_t corrected_timestamp =
-              last_frame_timestamp_us + frame_duration_us;
-          LOG_DEBUG("Corrected non-monotonic video timestamp on channel "
-                    << encChn << ": raw=" << frame_timestamp
-                    << " corrected=" << corrected_timestamp);
-          frame_timestamp = corrected_timestamp;
-        }
+        int64_t frame_timestamp = nextFrameTimestampUs(
+            encChn, raw_frame_timestamp, last_frame_timestamp_us,
+            frame_duration_us);
         last_frame_timestamp_us = frame_timestamp;
+        global_video[encChn]->latestFrameTimestampUs.store(
+            frame_timestamp, std::memory_order_relaxed);
 
         struct timeval frame_time;
         frame_time.tv_sec = frame_timestamp / 1000000;
@@ -94,13 +194,23 @@ void VideoWorker::run() {
                   << frame_timestamp << " frame_time.tv_sec="
                   << frame_time.tv_sec << " frame_time.tv_usec="
                   << frame_time.tv_usec << " duration_us="
-                  << frame_duration_us);
+                  << frame_duration_us << " raw_frame_timestamp="
+                  << raw_frame_timestamp);
+
+        const bool stream_is_h265 = isH265Stream(global_video[encChn].get());
+        bool frame_has_sps = false;
+        bool frame_has_pps = false;
+        bool frame_has_vps = !stream_is_h265;
+        bool frame_has_idr = false;
+        std::vector<H264NALUnit> frame_nalus;
+        frame_nalus.reserve(stream.packCount);
 
         for (uint32_t i = 0; i < stream.packCount; ++i) {
           fps++;
           bps += stream.pack[i].length;
 
-          if (global_video[encChn]->hasDataCallback) {
+          if (global_video[encChn]->hasDataCallback ||
+              bootstrap_capture_active) {
 #if defined(PLATFORM_T31) || defined(PLATFORM_T40) || defined(PLATFORM_T41) || \
     defined(PLATFORM_C100)
             uint8_t *start = (uint8_t *)stream.virAddr + stream.pack[i].offset;
@@ -120,76 +230,211 @@ void VideoWorker::run() {
             // We use start+4 because the encoder inserts 4-byte MPEG
             //'startcodes' at the beginning of each NAL. Live555 complains
             nalu.data.insert(nalu.data.end(), start + 4, end);
-            if (global_video[encChn]->idr == false) {
+
 #if defined(PLATFORM_T31) || defined(PLATFORM_T40) || defined(PLATFORM_T41) || \
     defined(PLATFORM_C100)
-              if (stream.pack[i].nalType.h264NalType == 7 ||
-                  stream.pack[i].nalType.h264NalType == 8 ||
-                  stream.pack[i].nalType.h264NalType == 5) {
-                global_video[encChn]->idr = true;
-              } else if (stream.pack[i].nalType.h265NalType == 32) {
-                global_video[encChn]->idr = true;
+            if (stream_is_h265) {
+              const int nalType = stream.pack[i].nalType.h265NalType;
+              frame_has_vps = frame_has_vps || nalType == 32;
+              frame_has_sps = frame_has_sps || nalType == 33;
+              frame_has_pps = frame_has_pps || nalType == 34;
+              frame_has_idr = frame_has_idr || isH265IdrType(nalType);
+              if (nalType == 32) {
+                cachedVps = nalu;
+              } else if (nalType == 33) {
+                cachedSps = nalu;
+              } else if (nalType == 34) {
+                cachedPps = nalu;
               }
+            } else {
+              const int nalType = stream.pack[i].nalType.h264NalType;
+              frame_has_sps = frame_has_sps || nalType == 7;
+              frame_has_pps = frame_has_pps || nalType == 8;
+              frame_has_idr = frame_has_idr || nalType == 5;
+              if (nalType == 7) {
+                cachedSps = nalu;
+              } else if (nalType == 8) {
+                cachedPps = nalu;
+              }
+            }
 #elif defined(PLATFORM_T10) || defined(PLATFORM_T20) ||                        \
     defined(PLATFORM_T21) || defined(PLATFORM_T23)
-              if (stream.pack[i].dataType.h264Type == 7 ||
-                  stream.pack[i].dataType.h264Type == 8 ||
-                  stream.pack[i].dataType.h264Type == 5) {
-                global_video[encChn]->idr = true;
-              }
+            const int nalType = stream.pack[i].dataType.h264Type;
+            frame_has_sps = frame_has_sps || nalType == 7;
+            frame_has_pps = frame_has_pps || nalType == 8;
+            frame_has_idr = frame_has_idr || nalType == 5;
+            if (nalType == 7) {
+              cachedSps = nalu;
+            } else if (nalType == 8) {
+              cachedPps = nalu;
+            }
 #elif defined(PLATFORM_T30)
-              if (stream.pack[i].dataType.h264Type == 7 ||
-                  stream.pack[i].dataType.h264Type == 8 ||
-                  stream.pack[i].dataType.h264Type == 5) {
-                global_video[encChn]->idr = true;
-              } else if (stream.pack[i].dataType.h265Type == 32) {
-                global_video[encChn]->idr = true;
+            if (stream_is_h265) {
+              const int nalType = stream.pack[i].dataType.h265Type;
+              frame_has_vps = frame_has_vps || nalType == 32;
+              frame_has_sps = frame_has_sps || nalType == 33;
+              frame_has_pps = frame_has_pps || nalType == 34;
+              frame_has_idr = frame_has_idr || isH265IdrType(nalType);
+              if (nalType == 32) {
+                cachedVps = nalu;
+              } else if (nalType == 33) {
+                cachedSps = nalu;
+              } else if (nalType == 34) {
+                cachedPps = nalu;
               }
+            } else {
+              const int nalType = stream.pack[i].dataType.h264Type;
+              frame_has_sps = frame_has_sps || nalType == 7;
+              frame_has_pps = frame_has_pps || nalType == 8;
+              frame_has_idr = frame_has_idr || nalType == 5;
+              if (nalType == 7) {
+                cachedSps = nalu;
+              } else if (nalType == 8) {
+                cachedPps = nalu;
+              }
+            }
 #endif
-            }
-
-            if (global_video[encChn]->idr == true) {
-              const size_t nalu_size = nalu.data.size();
-              const bool queued_without_drop =
-                  global_video[encChn]->msgChannel->write_wait_drop_oldest(
-                      std::move(nalu), std::chrono::milliseconds(5));
-              if (!queued_without_drop) {
-                congestion_drop_count++;
-                const auto now = std::chrono::steady_clock::now();
-                if (last_congestion_warn ==
-                        std::chrono::steady_clock::time_point{} ||
-                    now - last_congestion_warn >= std::chrono::seconds(1)) {
-                  LOG_WARN("video channel:" << encChn
-                                            << ". sink congested, dropped "
-                                            << congestion_drop_count
-                                            << " NAL(s) in the last interval"
-                                            << ", last package:" << i << " of "
-                                            << stream.packCount
-                                            << ", packageSize:" << nalu_size);
-                  congestion_drop_count = 0;
-                  last_congestion_warn = now;
-                }
-              }
-              // Always notify reader when new data is available, even after
-              // overflow recovery with oldest-drop.
-              std::unique_lock<std::mutex> lock_stream{
-                  global_video[encChn]->onDataCallbackLock};
-              if (global_video[encChn]->onDataCallback)
-                global_video[encChn]->onDataCallback();
-            }
+            frame_nalus.push_back(std::move(nalu));
 #if defined(USE_AUDIO_STREAM_REPLICATOR)
             /* Since the audio stream is permanently in use by the stream
              * replicator, and the audio grabber and encoder standby is also
              * controlled by the video threads we need to wakeup the audio
              * thread
              */
-            if (cfg->audio.input_enabled && !global_audio[0]->active &&
+            if (global_video[encChn]->hasDataCallback &&
+                cfg->audio.input_enabled && !global_audio[0]->active &&
                 !global_restart) {
               LOG_DDEBUG("NOTIFY AUDIO " << !global_audio[0]->active << " "
                                          << cfg->audio.input_enabled);
               global_audio[0]->should_grab_frames.notify_one();
             }
 #endif
+          }
+        }
+
+        if (global_video[encChn]->hasDataCallback ||
+            bootstrap_capture_active) {
+          const bool needParameterSetInjection = frame_has_idr;
+          std::vector<H264NALUnit> injectedParameterSets;
+          if (needParameterSetInjection) {
+            if (stream_is_h265) {
+              if (!frame_has_vps && !cachedVps.data.empty()) {
+                injectedParameterSets.push_back(
+                    cloneParameterSetForFrame(cachedVps, frame_time));
+                frame_has_vps = true;
+              }
+              if (!frame_has_sps && !cachedSps.data.empty()) {
+                injectedParameterSets.push_back(
+                    cloneParameterSetForFrame(cachedSps, frame_time));
+                frame_has_sps = true;
+              }
+              if (!frame_has_pps && !cachedPps.data.empty()) {
+                injectedParameterSets.push_back(
+                    cloneParameterSetForFrame(cachedPps, frame_time));
+                frame_has_pps = true;
+              }
+            } else {
+              if (!frame_has_sps && !cachedSps.data.empty()) {
+                injectedParameterSets.push_back(
+                    cloneParameterSetForFrame(cachedSps, frame_time));
+                frame_has_sps = true;
+              }
+              if (!frame_has_pps && !cachedPps.data.empty()) {
+                injectedParameterSets.push_back(
+                    cloneParameterSetForFrame(cachedPps, frame_time));
+                frame_has_pps = true;
+              }
+            }
+          }
+
+          if (!injectedParameterSets.empty()) {
+            frame_nalus.insert(frame_nalus.begin(), injectedParameterSets.begin(),
+                               injectedParameterSets.end());
+            LOG_DEBUG("video channel:" << encChn
+                                       << ". prepended cached parameter sets"
+                                       << " count="
+                                       << injectedParameterSets.size());
+          }
+
+          const bool bootstrap_only =
+              bootstrap_capture_active && !global_video[encChn]->hasDataCallback;
+          const bool frame_is_bootstrap =
+              stream_is_h265
+                  ? isH265BootstrapFrame(frame_has_vps, frame_has_sps,
+                                         frame_has_pps, frame_has_idr)
+                  : isH264BootstrapFrame(frame_has_sps, frame_has_pps,
+                                         frame_has_idr);
+          const bool frame_has_resync_point = frame_has_idr;
+
+          if (!bootstrap_only &&
+              (global_video[encChn]->sync_required ||
+               !global_video[encChn]->idr)) {
+            if (!frame_has_resync_point) {
+              const auto now = std::chrono::steady_clock::now();
+              if (last_resync_request ==
+                      std::chrono::steady_clock::time_point{} ||
+                  now - last_resync_request >= std::chrono::milliseconds(250)) {
+                global_video[encChn]->msgChannel->clear();
+                IMP_Encoder_RequestIDR(encChn);
+                IMPEncoder::flush(encChn);
+                last_resync_request = now;
+              }
+              IMP_Encoder_ReleaseStream(encChn, &stream);
+              continue;
+            }
+
+            global_video[encChn]->msgChannel->clear();
+            global_video[encChn]->idr = true;
+            global_video[encChn]->sync_required = false;
+            LOG_INFO("video channel:" << encChn
+                                      << ". video sync restored on IDR"
+                                      << ", bootstrap_only:" << bootstrap_only
+                                      << ", frame_is_bootstrap:"
+                                      << frame_is_bootstrap);
+          }
+
+          if (!frame_nalus.empty()) {
+            const bool queued_frame =
+                global_video[encChn]->msgChannel->write_batch_wait_all(
+                    frame_nalus.begin(), frame_nalus.end(),
+                    std::chrono::milliseconds(5));
+            if (!queued_frame) {
+              congestion_drop_count += frame_nalus.size();
+              const size_t cleared_backlog =
+                  global_video[encChn]->msgChannel->clear();
+              global_video[encChn]->sync_required = true;
+              global_video[encChn]->idr = false;
+              IMP_Encoder_RequestIDR(encChn);
+              IMPEncoder::flush(encChn);
+
+              const auto now = std::chrono::steady_clock::now();
+              if (last_congestion_warn ==
+                      std::chrono::steady_clock::time_point{} ||
+                  now - last_congestion_warn >= std::chrono::seconds(1)) {
+                LOG_WARN("video channel:" << encChn
+                                          << ". sink congested, forcing resync"
+                                          << ", dropped "
+                                          << congestion_drop_count
+                                          << " queued NAL(s) in the last interval"
+                                          << ", cleared_backlog:"
+                                          << cleared_backlog
+                                          << ", frame packs:"
+                                          << frame_nalus.size()
+                                          << ", packCount:" << stream.packCount
+                                          << ", capacity:"
+                                          << global_video[encChn]
+                                                 ->msgChannel->capacity());
+                congestion_drop_count = 0;
+                last_congestion_warn = now;
+              }
+            } else {
+              if (global_video[encChn]->hasDataCallback) {
+                std::unique_lock<std::mutex> lock_stream{
+                    global_video[encChn]->onDataCallbackLock};
+                if (global_video[encChn]->onDataCallback)
+                  global_video[encChn]->onDataCallback();
+              }
+            }
           }
         }
 
@@ -235,7 +480,8 @@ void VideoWorker::run() {
                    << ") timeout !");
       }
     } else if (global_video[encChn]->onDataCallback == nullptr &&
-               !global_restart_video && !global_video[encChn]->run_for_jpeg) {
+               !global_restart_video && !global_video[encChn]->run_for_jpeg &&
+               !bootstrap_capture_active) {
       LOG_DDEBUG("VIDEO LOCK"
                  << " channel:" << encChn << " hasCallbackIsNull:"
                  << (global_video[encChn]->onDataCallback == nullptr)
@@ -250,7 +496,9 @@ void VideoWorker::run() {
       std::unique_lock<std::mutex> lock_stream{mutex_main};
       global_video[encChn]->active = false;
       while (global_video[encChn]->onDataCallback == nullptr &&
-             !global_restart_video && !global_video[encChn]->run_for_jpeg)
+             !global_restart_video && !global_video[encChn]->run_for_jpeg &&
+             !global_video[encChn]->bootstrap_capture_active.load(
+                 std::memory_order_relaxed))
         global_video[encChn]->should_grab_frames.wait(lock_stream);
 
       global_video[encChn]->active = true;

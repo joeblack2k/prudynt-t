@@ -9,6 +9,7 @@
 #include "Logger.hpp"
 #include "RTSPStatus.hpp"
 #include "liveMedia.hh"
+#include <vector>
 
 class RTSP {
 public:

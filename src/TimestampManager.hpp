@@ -78,6 +78,7 @@ public:
 
 private:
   bool isWallclockTimestampUs(uint64_t timestampUs) const;
+  int64_t unwrapImpTimestampUsLocked(uint64_t timestampUs);
 
   TimestampManager() = default;
   ~TimestampManager() = default;
@@ -88,6 +89,8 @@ private:
 
   bool initialized = false;
   int64_t wallclockOffsetUs = 0;
+  bool haveLastImpTimestamp = false;
+  uint64_t lastImpTimestampUs = 0;
   mutable std::mutex mutex; // Thread safety
 };
 

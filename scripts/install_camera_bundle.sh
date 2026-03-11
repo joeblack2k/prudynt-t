@@ -50,7 +50,7 @@ if [ -d '$REMOTE_DIR' ]; then
 fi
 
 find_live_pids() {
-	ps w | awk '/\\/opt\\/prudynt-bundle-.*\\/bin\\/prudynt\\.real/ && !/awk/ {print \$1}'
+	ps w | awk '/\\/bin\\/prudynt\\.real/ && !/awk/ {print \$1}'
 }
 
 wait_for_live_exit() {
@@ -85,7 +85,15 @@ wait_for_live_exit 5
 rm -f /run/prudynt.pid
 mv '$REMOTE_STAGING' '$REMOTE_DIR'
 ln -sfn '$REMOTE_DIR/prudynt' /opt/prudynt.patched
-ln -sfn /opt/prudynt.patched /usr/bin/prudynt
+if rm -f /usr/bin/prudynt 2>/dev/null; then
+	ln -sfn /opt/prudynt.patched /usr/bin/prudynt
+else
+	cat >/usr/bin/prudynt <<'EOF'
+#!/bin/sh
+exec /opt/prudynt.patched "$@"
+EOF
+	chmod 755 /usr/bin/prudynt
+fi
 /etc/init.d/S31prudynt start
 sleep 2
 

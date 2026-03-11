@@ -2,13 +2,20 @@
 #include "GroupsockHelper.hh"
 #include "WorkerUtils.hpp"
 #include <iostream>
-
-static unsigned frameDurationUs(const AudioFrame &) {
-  return 0;
+static unsigned frameDurationUs(const AudioFrame &frame) {
+  return frame.durationInMicroseconds;
 }
 
 static unsigned frameDurationUs(const H264NALUnit &nal) {
   return nal.durationInMicroseconds;
+}
+
+static bool endsAccessUnit(const AudioFrame &) {
+  return false;
+}
+
+static bool endsAccessUnit(const H264NALUnit &nal) {
+  return nal.endsAccessUnit;
 }
 
 // explicit instantiation
@@ -42,9 +49,17 @@ IMPDeviceSource<FrameType, Stream>::IMPDeviceSource(
 
 template <typename FrameType, typename Stream>
 void IMPDeviceSource<FrameType, Stream>::deinit() {
+  if (deinitialized) {
+    return;
+  }
+  deinitialized = true;
+
   std::lock_guard lock_stream{mutex_main};
   std::lock_guard lock_callback{stream->onDataCallbackLock};
-  envir().taskScheduler().deleteEventTrigger(eventTriggerId);
+  if (eventTriggerId != 0) {
+    envir().taskScheduler().deleteEventTrigger(eventTriggerId);
+    eventTriggerId = 0;
+  }
   stream->hasDataCallback = false;
   stream->onDataCallback = nullptr;
   LOG_DEBUG("IMPDeviceSource " << name
@@ -75,6 +90,7 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
   if (stream->msgChannel->read(&nal)) {
     if (fTo == nullptr || nal.data.empty()) {
       fFrameSize = 0;
+      lastDeliveredEndsAccessUnit = false;
       return;
     }
 
@@ -87,6 +103,7 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
 
     fPresentationTime = nal.time;
     fDurationInMicroseconds = frameDurationUs(nal);
+    lastDeliveredEndsAccessUnit = endsAccessUnit(nal);
 
     // TIMESTAMP DEBUG: Log RTP presentation time assignment
     LOG_DEBUG("RTP_TIMESTAMP_3_PRESENTATION: fPresentationTime.tv_sec="
@@ -100,5 +117,6 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
     }
   } else {
     fFrameSize = 0;
+    lastDeliveredEndsAccessUnit = false;
   }
 }
