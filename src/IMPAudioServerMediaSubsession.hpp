@@ -6,10 +6,12 @@
 class IMPAudioServerMediaSubsession : public OnDemandServerMediaSubsession {
 public:
   static IMPAudioServerMediaSubsession *createNew(UsageEnvironment &env,
-                                                  int audioChn);
+                                                  int audioChn,
+                                                  int videoChn);
 
 protected:
-  IMPAudioServerMediaSubsession(UsageEnvironment &env, int audioChn);
+  IMPAudioServerMediaSubsession(UsageEnvironment &env, int audioChn,
+                                int videoChn);
   virtual ~IMPAudioServerMediaSubsession();
 
   virtual FramedSource *createNewStreamSource(unsigned clientSessionId,
@@ -17,6 +19,12 @@ protected:
   virtual RTPSink *createNewRTPSink(Groupsock *rtpGroupsock,
                                     unsigned char rtpPayloadTypeIfDynamic,
                                     FramedSource *inputSource);
+  virtual void startStream(
+      unsigned clientSessionId, void *streamToken, TaskFunc *rtcpRRHandler,
+      void *rtcpRRHandlerClientData, unsigned short &rtpSeqNum,
+      unsigned &rtpTimestamp,
+      ServerRequestAlternativeByteHandler *serverRequestAlternativeByteHandler,
+      void *serverRequestAlternativeByteHandlerClientData);
 
 protected:
   virtual char const *getAuxSDPLine(RTPSink *rtpSink,
@@ -24,6 +32,7 @@ protected:
 
 private:
   int audioChn;
+  int videoChn;
   char *fAuxSDPLine = nullptr;
 };
 

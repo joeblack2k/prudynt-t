@@ -2,9 +2,10 @@
 #include "Config.hpp"
 #include "GroupsockHelper.hh"
 #include "H264VideoRTPSink.hh"
-#include "H264VideoStreamDiscreteFramer.hh"
+#include "H264VideoStreamFramer.hh"
 #include "H265VideoRTPSink.hh"
-#include "H265VideoStreamDiscreteFramer.hh"
+#include "H265VideoStreamFramer.hh"
+#include "IMPEncoder.hpp"
 #include "IMPDeviceSource.hpp"
 #include <iostream>
 #include <memory>
@@ -23,7 +24,7 @@ IMPServerMediaSubsession::IMPServerMediaSubsession(
     UsageEnvironment &env,
     H264NALUnit *vps, // Change to pointer to make optional
     H264NALUnit sps, H264NALUnit pps, int encChn)
-    : OnDemandServerMediaSubsession(env, true),
+    : OnDemandServerMediaSubsession(env, false),
       vps(vps ? new H264NALUnit(*vps) : nullptr), // Copy if not nullptr
       sps(sps), pps(pps), encChn(encChn) {
 }
@@ -39,14 +40,25 @@ IMPServerMediaSubsession::createNewStreamSource(unsigned clientSessionId,
   LOG_DEBUG("Create Stream Source. ");
   estBitrate = cfg->rtsp.est_bitrate; // The expected bitrate?
 
-  auto imp = IMPDeviceSource<H264NALUnit, video_stream>::createNew(
+  // Reused live555 sources keep the video queue alive between client sessions.
+  // Drop any stale NAL backlog so a new RTSP PLAY always starts on a fresh
+  // IDR-driven timeline instead of replaying older packets with future PTS.
+  global_video[encChn]->msgChannel->clear();
+  global_video[encChn]->sync_required.store(true, std::memory_order_relaxed);
+  global_video[encChn]->idr = false;
+  global_video[encChn]->latestFrameTimestampUs.store(0,
+                                                     std::memory_order_relaxed);
+  IMP_Encoder_RequestIDR(encChn);
+  IMPEncoder::flush(encChn);
+
+  auto imp = IMPDeviceSource<VideoAccessUnit, video_stream>::createNew(
       envir(), encChn, global_video[encChn], "video");
   // Here we need to decide based on the format whether to use H264 or H265
   // framer
   if (vps) {
-    return H265VideoStreamDiscreteFramer::createNew(envir(), imp, false, false);
+    return H265VideoStreamFramer::createNew(envir(), imp, false, false);
   } else { // Let's assume the default is H264 if not H265
-    return H264VideoStreamDiscreteFramer::createNew(envir(), imp, false, false);
+    return H264VideoStreamFramer::createNew(envir(), imp, false, false);
   }
 }
 

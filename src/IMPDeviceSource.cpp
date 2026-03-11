@@ -2,9 +2,24 @@
 #include "GroupsockHelper.hh"
 #include "WorkerUtils.hpp"
 #include <iostream>
+static unsigned frameDurationUs(const AudioFrame &frame) {
+  return frame.durationInMicroseconds;
+}
+
+static unsigned frameDurationUs(const VideoAccessUnit &accessUnit) {
+  return accessUnit.durationInMicroseconds;
+}
+
+static bool endsAccessUnit(const AudioFrame &) {
+  return false;
+}
+
+static bool endsAccessUnit(const VideoAccessUnit &) {
+  return true;
+}
 
 // explicit instantiation
-template class IMPDeviceSource<H264NALUnit, video_stream>;
+template class IMPDeviceSource<VideoAccessUnit, video_stream>;
 template class IMPDeviceSource<AudioFrame, audio_stream>;
 
 template <typename FrameType, typename Stream>
@@ -34,9 +49,17 @@ IMPDeviceSource<FrameType, Stream>::IMPDeviceSource(
 
 template <typename FrameType, typename Stream>
 void IMPDeviceSource<FrameType, Stream>::deinit() {
+  if (deinitialized) {
+    return;
+  }
+  deinitialized = true;
+
   std::lock_guard lock_stream{mutex_main};
   std::lock_guard lock_callback{stream->onDataCallbackLock};
-  envir().taskScheduler().deleteEventTrigger(eventTriggerId);
+  if (eventTriggerId != 0) {
+    envir().taskScheduler().deleteEventTrigger(eventTriggerId);
+    eventTriggerId = 0;
+  }
   stream->hasDataCallback = false;
   stream->onDataCallback = nullptr;
   LOG_DEBUG("IMPDeviceSource " << name
@@ -65,6 +88,12 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
 
   FrameType nal;
   if (stream->msgChannel->read(&nal)) {
+    if (fTo == nullptr || nal.data.empty()) {
+      fFrameSize = 0;
+      lastDeliveredEndsAccessUnit = false;
+      return;
+    }
+
     if (nal.data.size() > fMaxSize) {
       fFrameSize = fMaxSize;
       fNumTruncatedBytes = nal.data.size() - fMaxSize;
@@ -73,6 +102,8 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
     }
 
     fPresentationTime = nal.time;
+    fDurationInMicroseconds = frameDurationUs(nal);
+    lastDeliveredEndsAccessUnit = endsAccessUnit(nal);
 
     // TIMESTAMP DEBUG: Log RTP presentation time assignment
     LOG_DEBUG("RTP_TIMESTAMP_3_PRESENTATION: fPresentationTime.tv_sec="
@@ -86,5 +117,6 @@ void IMPDeviceSource<FrameType, Stream>::deliverFrame() {
     }
   } else {
     fFrameSize = 0;
+    lastDeliveredEndsAccessUnit = false;
   }
 }

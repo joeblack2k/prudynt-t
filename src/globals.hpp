@@ -3,8 +3,15 @@
 
 #include "liveMedia.hh"
 #include <atomic>
+#include <condition_variable>
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <semaphore>
+#include <sys/time.h>
+#include <vector>
 
 #include "IMPAudio.hpp"
 #include "IMPBackchannel.hpp"
@@ -12,7 +19,7 @@
 #include "IMPFramesource.hpp"
 #include "MsgChannel.hpp"
 
-#define MSG_CHANNEL_SIZE 20
+#define MSG_CHANNEL_SIZE 512
 #define NUM_AUDIO_CHANNELS 1
 #define NUM_VIDEO_CHANNELS 2
 
@@ -24,11 +31,20 @@ extern std::mutex
 struct AudioFrame {
   std::vector<uint8_t> data;
   struct timeval time;
+  unsigned durationInMicroseconds{0};
 };
 
 struct H264NALUnit {
   std::vector<uint8_t> data;
   struct timeval time;
+  unsigned durationInMicroseconds{0};
+  bool endsAccessUnit{false};
+};
+
+struct VideoAccessUnit {
+  std::vector<uint8_t> data;
+  struct timeval time;
+  unsigned durationInMicroseconds{0};
 };
 
 struct BackchannelFrame {
@@ -86,6 +102,7 @@ struct audio_stream {
   std::mutex onDataCallbackLock; // protects onDataCallback from deallocation
   std::condition_variable should_grab_frames;
   std::binary_semaphore is_activated{0};
+  std::atomic<int> clockVideoChn;
 
   StreamReplicator *streamReplicator = nullptr;
 
@@ -93,7 +110,7 @@ struct audio_stream {
       : devId(devId), aiChn(aiChn), aeChn(aeChn), running(false),
         imp_audio(nullptr),
         msgChannel(std::make_shared<MsgChannel<AudioFrame>>(30)),
-        onDataCallback{nullptr}, hasDataCallback{false} {
+        onDataCallback{nullptr}, hasDataCallback{false}, clockVideoChn{0} {
   }
 };
 
@@ -106,21 +123,27 @@ struct video_stream {
   bool idr;
   int idr_fix;
   bool active{false};
+  std::atomic<bool> ready;
   IMPEncoder *imp_encoder;
   IMPFramesource *imp_framesource;
-  std::shared_ptr<MsgChannel<H264NALUnit>> msgChannel;
+  std::shared_ptr<MsgChannel<VideoAccessUnit>> msgChannel;
   std::function<void(void)> onDataCallback;
   bool run_for_jpeg;                 // see comment in audio_stream
   std::atomic<bool> hasDataCallback; // see comment in audio_stream
+  std::atomic<bool> sync_required;
+  std::atomic<bool> bootstrap_capture_active;
+  std::atomic<int64_t> latestFrameTimestampUs;
   std::mutex onDataCallbackLock; // protects onDataCallback from deallocation
   std::condition_variable should_grab_frames;
   std::binary_semaphore is_activated{0};
 
   video_stream(int encChn, _stream *stream, const char *name)
       : encChn(encChn), stream(stream), name(name), running(false), idr(false),
-        idr_fix(0), imp_encoder(nullptr), imp_framesource(nullptr),
-        msgChannel(std::make_shared<MsgChannel<H264NALUnit>>(MSG_CHANNEL_SIZE)),
-        onDataCallback(nullptr), run_for_jpeg{false}, hasDataCallback{false} {
+        idr_fix(0), ready(false), imp_encoder(nullptr), imp_framesource(nullptr),
+        msgChannel(std::make_shared<MsgChannel<VideoAccessUnit>>(MSG_CHANNEL_SIZE)),
+        onDataCallback(nullptr), run_for_jpeg{false}, hasDataCallback{false},
+        sync_required{true}, bootstrap_capture_active{false},
+        latestFrameTimestampUs{0} {
   }
 };
 

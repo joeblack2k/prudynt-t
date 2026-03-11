@@ -1,7 +1,15 @@
 #!/bin/bash
 set -e
-#: "${PRUDYNT_CROSS:=ccache mipsel-linux-}"
-: "${PRUDYNT_CROSS:=/home/paul/output/wyze_cam3_t31x_gc2053_rtl8189ftv/host/bin/mipsel-linux-}"
+if [[ -z "${PRUDYNT_CROSS:-}" ]]; then
+	if [[ -x /opt/mipsel-thingino-linux-musl_sdk-buildroot/bin/mipsel-linux-gcc ]]; then
+		PRUDYNT_CROSS=/opt/mipsel-thingino-linux-musl_sdk-buildroot/bin/mipsel-linux-
+	elif command -v mipsel-linux-gcc >/dev/null 2>&1; then
+		PRUDYNT_CROSS=mipsel-linux-
+	else
+		echo "ERROR: unable to locate mipsel toolchain; set PRUDYNT_CROSS explicitly" >&2
+		exit 1
+	fi
+fi
 TOP=$(pwd)
 
 prudynt() {
@@ -56,9 +64,15 @@ prudynt() {
 	LDFLAGS=" -L./3rdparty/install/lib" \
 	-C $PWD all
 
-	echo "DONE. COPYING BINARY TO NFS"
-	cp -vf bin/prudynt /nfs/
-	cp -vf res/prudynt.json /nfs/
+	echo "DONE."
+	OUTPUT_DIR="${PRUDYNT_OUTPUT_DIR:-/nfs}"
+	if [[ -d "$OUTPUT_DIR" ]]; then
+		echo "Copying build artifacts to $OUTPUT_DIR"
+		cp -vf bin/prudynt "$OUTPUT_DIR/"
+		cp -vf res/prudynt.json "$OUTPUT_DIR/"
+	else
+		echo "Skipping artifact copy; output directory $OUTPUT_DIR is missing"
+	fi
 
 	exit 0
 }
@@ -161,12 +175,13 @@ deps() {
 	cd 3rdparty
 
 	# Smart live555 handling - only clone if directory doesn't exist
-	if [[ ! -d live ]]; then
-		echo "Cloning live555..."
-		git clone https://github.com/themactep/thingino-live555.git live
-	else
-		echo "live555 directory exists, checking for updates..."
-		cd live
+		if [[ ! -d live ]]; then
+			echo "Cloning live555..."
+			git clone https://github.com/themactep/thingino-live555.git live
+			cd live
+		else
+			echo "live555 directory exists, checking for updates..."
+			cd live
 		# Reset to clean state and pull latest changes
 		git reset --hard HEAD
 		git clean -fd
@@ -280,19 +295,56 @@ deps() {
 		echo "Cloning faac..."
 		git clone --depth=1 https://github.com/knik0/faac.git
 		cd faac
-		sed -i 's/^#define MAX_CHANNELS 64/#define MAX_CHANNELS 2/' libfaac/coder.h
 	else
 		echo "faac directory exists, using existing version..."
 		cd faac
 	fi
-	./bootstrap
-	if [[ $STATIC_BUILD -eq 1 || $HYBRID_BUILD -eq 1 ]]; then
-		CC="${PRUDYNT_CROSS}gcc" ./configure --host mipsel-linux-gnu --prefix="$TOP/3rdparty/install" --enable-static --disable-shared
-	else
-		CC="${PRUDYNT_CROSS}gcc" ./configure --host mipsel-linux-gnu --prefix="$TOP/3rdparty/install" --disable-static --enable-shared
+
+	if ! command -v meson >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+		echo "meson and ninja are required to build faac" >&2
+		exit 1
 	fi
-	make -j$(nproc)
-	make install
+
+	if grep -q '^#define MAX_CHANNELS 64' libfaac/coder.h; then
+		sed -i 's/^#define MAX_CHANNELS 64/#define MAX_CHANNELS 2/' libfaac/coder.h
+	fi
+
+	FAAC_BUILD_DIR="$PWD/build-cross"
+	FAAC_CROSS_FILE="$PWD/meson-cross.txt"
+	rm -rf "$FAAC_BUILD_DIR"
+	cat > "$FAAC_CROSS_FILE" <<EOF
+[binaries]
+c = '${PRUDYNT_CROSS}gcc'
+cpp = '${PRUDYNT_CROSS}g++'
+ar = '${PRUDYNT_CROSS}ar'
+strip = '${PRUDYNT_CROSS}strip'
+pkgconfig = 'pkg-config'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'linux'
+cpu_family = 'mips'
+cpu = 'mips32'
+endian = 'little'
+EOF
+
+	if [[ $STATIC_BUILD -eq 1 || $HYBRID_BUILD -eq 1 ]]; then
+		FAAC_DEFAULT_LIBRARY="static"
+	else
+		FAAC_DEFAULT_LIBRARY="shared"
+	fi
+
+	meson setup "$FAAC_BUILD_DIR" \
+		--cross-file "$FAAC_CROSS_FILE" \
+		--prefix "$TOP/3rdparty/install" \
+		--libdir lib \
+		-Dfrontend=false \
+		-Ddrm=false \
+		-Ddefault_library="$FAAC_DEFAULT_LIBRARY"
+	meson compile -C "$FAAC_BUILD_DIR"
+	meson install -C "$FAAC_BUILD_DIR"
 	cd ../../
 
 	# Optional: Build FFmpeg when -ffmpeg is requested

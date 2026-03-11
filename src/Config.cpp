@@ -158,6 +158,7 @@ std::vector<ConfigItem<bool>> CFG::getBoolItems() {
 #endif
       {"stream0.enabled", stream0.enabled, true, validateBool},
       {"stream0.allow_shared", stream0.allow_shared, true, validateBool},
+      {"stream0.scale_enabled", stream0.scale_enabled, false, validateBool},
       {"stream0.osd.enabled", stream0.osd.enabled, true, validateBool},
       {"stream0.osd.logo_enabled", stream0.osd.logo_enabled, true,
        validateBool},
@@ -172,6 +173,7 @@ std::vector<ConfigItem<bool>> CFG::getBoolItems() {
 #endif
       {"stream1.enabled", stream1.enabled, true, validateBool},
       {"stream1.allow_shared", stream1.allow_shared, true, validateBool},
+      {"stream1.scale_enabled", stream1.scale_enabled, false, validateBool},
       {"stream1.osd.enabled", stream1.osd.enabled, true, validateBool},
       {"stream1.osd.logo_enabled", stream1.osd.logo_enabled, true,
        validateBool},

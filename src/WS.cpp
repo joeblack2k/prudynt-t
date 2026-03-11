@@ -1,6 +1,7 @@
 #include "WS.hpp"
 #include "Config.hpp"
 #include "OSD.hpp"
+#include "RuntimeGuard.hpp"
 #include "globals.hpp"
 #include "libwebsockets.h"
 #include <filesystem>
@@ -2347,6 +2348,11 @@ void WS::start() {
 }
 
 void *WS::run(void *arg) {
-  ((WS *)arg)->start();
-  return nullptr;
+  try {
+    ((WS *)arg)->start();
+    return nullptr;
+  } catch (...) {
+    RuntimeGuard::logCaughtException("WS::run");
+    return nullptr;
+  }
 }

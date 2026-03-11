@@ -161,6 +161,9 @@ int IMPAudio::init() {
     return ret;
   }
 
+  sample_rate = ioattr.samplerate;
+  input_samples_per_frame = ioattr.numPerFrm;
+
   ret = IMP_AI_Enable(devId);
   LOG_DEBUG_OR_ERROR(ret, "IMP_AI_Enable(" << devId << ")");
   if (ret != 0) {

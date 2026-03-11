@@ -9,11 +9,12 @@
 #include "Logger.hpp"
 #include "RTSPStatus.hpp"
 #include "liveMedia.hh"
+#include <vector>
 
 class RTSP {
 public:
   RTSP() {};
-  void addSubsession(int chnNr, _stream &stream);
+  bool addSubsession(int chnNr, _stream &stream);
   void start();
   static void *run(void *arg);
 

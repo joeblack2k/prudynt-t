@@ -43,7 +43,6 @@ protected:
 
     // request idr frame every second for the next x seconds
     global_video[encChn]->idr_fix = 5;
-    IMPEncoder::flush(encChn);
   }
 
 private:

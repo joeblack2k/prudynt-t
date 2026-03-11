@@ -24,6 +24,7 @@ private:
 
   int encChn;
   std::unique_ptr<AudioReframer> reframer;
+  unsigned int reframerInputChannels = 0;
 
   // Frame accumulator for Opus
   std::vector<int16_t> frameBuffer;
@@ -36,6 +37,8 @@ private:
 
   // Diagnostics / metrics
   std::atomic<uint32_t> bufferDropCount{0};
+
+  int64_t lastAacPacketTimestampUs = 0;
 };
 
 #endif // AUDIO_SUPPORT

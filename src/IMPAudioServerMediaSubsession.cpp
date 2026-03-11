@@ -10,13 +10,15 @@
 #include <cstring>
 
 IMPAudioServerMediaSubsession *
-IMPAudioServerMediaSubsession::createNew(UsageEnvironment &env, int audioChn) {
-  return new IMPAudioServerMediaSubsession(env, audioChn);
+IMPAudioServerMediaSubsession::createNew(UsageEnvironment &env, int audioChn,
+                                         int videoChn) {
+  return new IMPAudioServerMediaSubsession(env, audioChn, videoChn);
 }
 
 IMPAudioServerMediaSubsession::IMPAudioServerMediaSubsession(
-    UsageEnvironment &env, int audioChn)
-    : OnDemandServerMediaSubsession(env, true), audioChn(audioChn) {
+    UsageEnvironment &env, int audioChn, int videoChn)
+    : OnDemandServerMediaSubsession(env, false), audioChn(audioChn),
+      videoChn(videoChn) {
   LOG_INFO("IMPAudioServerMediaSubsession init");
 }
 
@@ -108,6 +110,22 @@ RTPSink *IMPAudioServerMediaSubsession::createNewRTPSink(
       envir(), rtpGroupsock, rtpPayloadFormat, rtpTimestampFrequency,
       /* sdpMediaTypeString*/ "audio", rtpPayloadFormatName,
       /* numChannels */ sdpChannels, allowMultipleFramesPerPacket);
+}
+
+void IMPAudioServerMediaSubsession::startStream(
+    unsigned clientSessionId, void *streamToken, TaskFunc *rtcpRRHandler,
+    void *rtcpRRHandlerClientData, unsigned short &rtpSeqNum,
+    unsigned &rtpTimestamp,
+    ServerRequestAlternativeByteHandler *serverRequestAlternativeByteHandler,
+    void *serverRequestAlternativeByteHandlerClientData) {
+  global_audio[audioChn]->msgChannel->clear();
+  global_audio[audioChn]->clockVideoChn.store(videoChn,
+                                              std::memory_order_relaxed);
+  global_audio[audioChn]->should_grab_frames.notify_one();
+  OnDemandServerMediaSubsession::startStream(
+      clientSessionId, streamToken, rtcpRRHandler, rtcpRRHandlerClientData,
+      rtpSeqNum, rtpTimestamp, serverRequestAlternativeByteHandler,
+      serverRequestAlternativeByteHandlerClientData);
 }
 
 char const *

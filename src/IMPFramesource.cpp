@@ -24,15 +24,13 @@ int IMPFramesource::init() {
 
   (void)IMP_FrameSource_GetChnAttr(chnNr, &chnAttr);
 
-  // That's a great idea but it does not work as intended. Needs more
-  // investigation.
-  // if ((sensor->width != stream->width) || (sensor->height != stream->height))
-  // {
-  //    scale = 1;
-  //} else {
-  //    scale = 0;
-  //}
-  scale = 1;
+  // Keep the sensor-native channel off the scaler path when possible. On
+  // low-RAM T31 systems this saves enough VBM memory to keep a second stream
+  // alive.
+  scale = (stream->scale_enabled || stream->rotation != 0 ||
+           sensor->width != stream->width || sensor->height != stream->height)
+              ? 1
+              : 0;
 
   // Set required base attributes
   chnAttr.picWidth = stream->width;
@@ -62,7 +60,7 @@ int IMPFramesource::init() {
   chnAttr.fcrop.height = chnAttr.picHeight;
 #endif
 
-  // Scaler config (only if dimensions differ)
+  // Scaler config
   chnAttr.scaler.enable = scale ? 1 : 0;
   if (stream->rotation != 0) {
     chnAttr.scaler.outwidth = stream->height;

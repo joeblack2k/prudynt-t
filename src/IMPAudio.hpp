@@ -44,6 +44,7 @@ public:
   int deinit();
   int bitrate; // computed during setup, in Kbps
   int sample_rate;
+  int input_samples_per_frame = 0;
   IMPAudioFormat format;
 
   int devId{};

@@ -2,6 +2,7 @@
 
 #include "Config.hpp"
 #include "Logger.hpp"
+#include "RuntimeGuard.hpp"
 #include "globals.hpp"
 
 #include <sys/inotify.h>
@@ -32,10 +33,15 @@ void ConfigWatcher::run() {
 void *ConfigWatcher::thread_entry(void *arg) {
   (void)arg; // Mark unused
   LOG_DEBUG("Starting config watch thread.");
-  ConfigWatcher watcher;
-  watcher.run();
-  LOG_DEBUG("Exiting config watch thread.");
-  return nullptr;
+  try {
+    ConfigWatcher watcher;
+    watcher.run();
+    LOG_DEBUG("Exiting config watch thread.");
+    return nullptr;
+  } catch (...) {
+    RuntimeGuard::logCaughtException("ConfigWatcher::thread_entry");
+    return nullptr;
+  }
 }
 
 void ConfigWatcher::watch_using_notify() {

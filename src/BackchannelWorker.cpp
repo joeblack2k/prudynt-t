@@ -2,6 +2,7 @@
 
 #include "IMPBackchannel.hpp"
 #include "Logger.hpp"
+#include "RuntimeGuard.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -341,17 +342,31 @@ void BackchannelWorker::run() {
 }
 
 void *BackchannelWorker::thread_entry(void *arg) {
+  (void)arg;
   LOG_INFO("Starting BackchannelWorker thread.");
 
-  global_backchannel->imp_backchannel = IMPBackchannel::createNew();
+  try {
+    global_backchannel->imp_backchannel = IMPBackchannel::createNew();
 
-  BackchannelWorker processor;
-  processor.run();
+    BackchannelWorker processor;
+    processor.run();
 
-  global_backchannel->imp_backchannel->deinit();
-  delete global_backchannel->imp_backchannel;
-  global_backchannel->imp_backchannel = nullptr;
+    global_backchannel->imp_backchannel->deinit();
+    delete global_backchannel->imp_backchannel;
+    global_backchannel->imp_backchannel = nullptr;
 
-  LOG_INFO("Exiting BackchannelWorker thread.");
-  return nullptr;
+    LOG_INFO("Exiting BackchannelWorker thread.");
+    return nullptr;
+  } catch (...) {
+    RuntimeGuard::logCaughtException("BackchannelWorker::thread_entry");
+    if (global_backchannel->imp_backchannel) {
+      global_backchannel->imp_backchannel->deinit();
+      delete global_backchannel->imp_backchannel;
+      global_backchannel->imp_backchannel = nullptr;
+    }
+    global_backchannel->running = false;
+    RuntimeGuard::requestRestart(RuntimeGuard::RESTART_AUDIO,
+                                 "BackchannelWorker::thread_entry");
+    return nullptr;
+  }
 }
