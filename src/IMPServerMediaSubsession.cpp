@@ -2,9 +2,9 @@
 #include "Config.hpp"
 #include "GroupsockHelper.hh"
 #include "H264VideoRTPSink.hh"
-#include "H264VideoStreamDiscreteFramer.hh"
+#include "H264VideoStreamFramer.hh"
 #include "H265VideoRTPSink.hh"
-#include "H265VideoStreamDiscreteFramer.hh"
+#include "H265VideoStreamFramer.hh"
 #include "IMPEncoder.hpp"
 #include "IMPDeviceSource.hpp"
 #include <iostream>
@@ -24,7 +24,7 @@ IMPServerMediaSubsession::IMPServerMediaSubsession(
     UsageEnvironment &env,
     H264NALUnit *vps, // Change to pointer to make optional
     H264NALUnit sps, H264NALUnit pps, int encChn)
-    : OnDemandServerMediaSubsession(env, true),
+    : OnDemandServerMediaSubsession(env, false),
       vps(vps ? new H264NALUnit(*vps) : nullptr), // Copy if not nullptr
       sps(sps), pps(pps), encChn(encChn) {
 }
@@ -51,14 +51,14 @@ IMPServerMediaSubsession::createNewStreamSource(unsigned clientSessionId,
   IMP_Encoder_RequestIDR(encChn);
   IMPEncoder::flush(encChn);
 
-  auto imp = IMPDeviceSource<H264NALUnit, video_stream>::createNew(
+  auto imp = IMPDeviceSource<VideoAccessUnit, video_stream>::createNew(
       envir(), encChn, global_video[encChn], "video");
   // Here we need to decide based on the format whether to use H264 or H265
   // framer
   if (vps) {
-    return H265VideoStreamDiscreteFramer::createNew(envir(), imp, false, true);
+    return H265VideoStreamFramer::createNew(envir(), imp, false, false);
   } else { // Let's assume the default is H264 if not H265
-    return H264VideoStreamDiscreteFramer::createNew(envir(), imp, false, true);
+    return H264VideoStreamFramer::createNew(envir(), imp, false, false);
   }
 }
 

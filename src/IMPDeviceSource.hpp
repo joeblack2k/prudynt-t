@@ -2,11 +2,14 @@
 #define IMPDeviceSource_hpp
 
 #include "AccessUnitBoundarySource.hh"
+#include "Config.hpp"
 #include "FramedSource.hh"
 #include "globals.hpp"
+#include <algorithm>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
+#include <type_traits>
 
 template <typename FrameType, typename Stream>
 class IMPDeviceSource : public FramedSource, public AccessUnitBoundarySource {
@@ -27,6 +30,14 @@ public:
     return lastDeliveredEndsAccessUnit;
   }
   void suspend() { deinit(); }
+  unsigned maxFrameSize() const override {
+    if constexpr (std::is_same_v<FrameType, VideoAccessUnit>) {
+      const unsigned configured =
+          cfg ? static_cast<unsigned>(cfg->rtsp.out_buffer_size) : 0U;
+      return std::max(1024U * 1024U, configured);
+    }
+    return 0;
+  }
 private:
   virtual void doGetNextFrame() override;
   static void deliverFrame0(void *clientData);

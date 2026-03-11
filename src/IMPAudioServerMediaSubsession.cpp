@@ -17,7 +17,7 @@ IMPAudioServerMediaSubsession::createNew(UsageEnvironment &env, int audioChn,
 
 IMPAudioServerMediaSubsession::IMPAudioServerMediaSubsession(
     UsageEnvironment &env, int audioChn, int videoChn)
-    : OnDemandServerMediaSubsession(env, true), audioChn(audioChn),
+    : OnDemandServerMediaSubsession(env, false), audioChn(audioChn),
       videoChn(videoChn) {
   LOG_INFO("IMPAudioServerMediaSubsession init");
 }

@@ -6,20 +6,20 @@ static unsigned frameDurationUs(const AudioFrame &frame) {
   return frame.durationInMicroseconds;
 }
 
-static unsigned frameDurationUs(const H264NALUnit &nal) {
-  return nal.durationInMicroseconds;
+static unsigned frameDurationUs(const VideoAccessUnit &accessUnit) {
+  return accessUnit.durationInMicroseconds;
 }
 
 static bool endsAccessUnit(const AudioFrame &) {
   return false;
 }
 
-static bool endsAccessUnit(const H264NALUnit &nal) {
-  return nal.endsAccessUnit;
+static bool endsAccessUnit(const VideoAccessUnit &) {
+  return true;
 }
 
 // explicit instantiation
-template class IMPDeviceSource<H264NALUnit, video_stream>;
+template class IMPDeviceSource<VideoAccessUnit, video_stream>;
 template class IMPDeviceSource<AudioFrame, audio_stream>;
 
 template <typename FrameType, typename Stream>

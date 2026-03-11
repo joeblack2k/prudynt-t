@@ -41,6 +41,12 @@ struct H264NALUnit {
   bool endsAccessUnit{false};
 };
 
+struct VideoAccessUnit {
+  std::vector<uint8_t> data;
+  struct timeval time;
+  unsigned durationInMicroseconds{0};
+};
+
 struct BackchannelFrame {
   std::vector<uint8_t> payload;
   IMPBackchannelFormat format;
@@ -120,7 +126,7 @@ struct video_stream {
   std::atomic<bool> ready;
   IMPEncoder *imp_encoder;
   IMPFramesource *imp_framesource;
-  std::shared_ptr<MsgChannel<H264NALUnit>> msgChannel;
+  std::shared_ptr<MsgChannel<VideoAccessUnit>> msgChannel;
   std::function<void(void)> onDataCallback;
   bool run_for_jpeg;                 // see comment in audio_stream
   std::atomic<bool> hasDataCallback; // see comment in audio_stream
@@ -134,7 +140,7 @@ struct video_stream {
   video_stream(int encChn, _stream *stream, const char *name)
       : encChn(encChn), stream(stream), name(name), running(false), idr(false),
         idr_fix(0), ready(false), imp_encoder(nullptr), imp_framesource(nullptr),
-        msgChannel(std::make_shared<MsgChannel<H264NALUnit>>(MSG_CHANNEL_SIZE)),
+        msgChannel(std::make_shared<MsgChannel<VideoAccessUnit>>(MSG_CHANNEL_SIZE)),
         onDataCallback(nullptr), run_for_jpeg{false}, hasDataCallback{false},
         sync_required{true}, bootstrap_capture_active{false},
         latestFrameTimestampUs{0} {

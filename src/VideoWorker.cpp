@@ -32,13 +32,24 @@ bool isH265IdrType(int nalType) {
   return nalType == 19 || nalType == 20 || nalType == 21;
 }
 
-H264NALUnit cloneParameterSetForFrame(const H264NALUnit &parameterSet,
-                                      const struct timeval &frameTime) {
-  H264NALUnit injected = parameterSet;
-  injected.time = frameTime;
-  injected.durationInMicroseconds = 0;
-  injected.endsAccessUnit = false;
-  return injected;
+bool isParameterSetNal(const std::vector<uint8_t> &nalData, bool isH265) {
+  if (nalData.empty()) {
+    return false;
+  }
+
+  const uint8_t nalType =
+      isH265 ? static_cast<uint8_t>((nalData[0] & 0x7E) >> 1)
+             : static_cast<uint8_t>(nalData[0] & 0x1F);
+  return isH265 ? (nalType == 32 || nalType == 33 || nalType == 34)
+                : (nalType == 7 || nalType == 8);
+}
+
+void appendAnnexBNalUnit(std::vector<uint8_t> &accessUnit,
+                         const std::vector<uint8_t> &nalData) {
+  static constexpr uint8_t kStartCode[] = {0x00, 0x00, 0x00, 0x01};
+  accessUnit.insert(accessUnit.end(), kStartCode,
+                    kStartCode + sizeof(kStartCode));
+  accessUnit.insert(accessUnit.end(), nalData.begin(), nalData.end());
 }
 
 int64_t sanitizeFrameTimestampUs(int chn, int64_t rawTimestampUs,
@@ -314,50 +325,44 @@ void VideoWorker::run() {
 
         if (global_video[encChn]->hasDataCallback ||
             bootstrap_capture_active) {
-          const bool needParameterSetInjection = frame_has_idr;
-          std::vector<H264NALUnit> injectedParameterSets;
-          if (needParameterSetInjection) {
+          const bool bootstrap_only =
+              bootstrap_capture_active && !global_video[encChn]->hasDataCallback;
+          const bool needBootstrapParameterSets =
+              frame_has_idr &&
+              (bootstrap_capture_active || global_video[encChn]->sync_required ||
+               !global_video[encChn]->idr);
+          if (needBootstrapParameterSets) {
+            std::vector<H264NALUnit> injectedParameterSets;
             if (stream_is_h265) {
               if (!frame_has_vps && !cachedVps.data.empty()) {
-                injectedParameterSets.push_back(
-                    cloneParameterSetForFrame(cachedVps, frame_time));
+                injectedParameterSets.push_back(cachedVps);
                 frame_has_vps = true;
               }
               if (!frame_has_sps && !cachedSps.data.empty()) {
-                injectedParameterSets.push_back(
-                    cloneParameterSetForFrame(cachedSps, frame_time));
+                injectedParameterSets.push_back(cachedSps);
                 frame_has_sps = true;
               }
               if (!frame_has_pps && !cachedPps.data.empty()) {
-                injectedParameterSets.push_back(
-                    cloneParameterSetForFrame(cachedPps, frame_time));
+                injectedParameterSets.push_back(cachedPps);
                 frame_has_pps = true;
               }
             } else {
               if (!frame_has_sps && !cachedSps.data.empty()) {
-                injectedParameterSets.push_back(
-                    cloneParameterSetForFrame(cachedSps, frame_time));
+                injectedParameterSets.push_back(cachedSps);
                 frame_has_sps = true;
               }
               if (!frame_has_pps && !cachedPps.data.empty()) {
-                injectedParameterSets.push_back(
-                    cloneParameterSetForFrame(cachedPps, frame_time));
+                injectedParameterSets.push_back(cachedPps);
                 frame_has_pps = true;
               }
             }
+            if (!injectedParameterSets.empty()) {
+              frame_nalus.insert(frame_nalus.begin(),
+                                 injectedParameterSets.begin(),
+                                 injectedParameterSets.end());
+            }
           }
 
-          if (!injectedParameterSets.empty()) {
-            frame_nalus.insert(frame_nalus.begin(), injectedParameterSets.begin(),
-                               injectedParameterSets.end());
-            LOG_DEBUG("video channel:" << encChn
-                                       << ". prepended cached parameter sets"
-                                       << " count="
-                                       << injectedParameterSets.size());
-          }
-
-          const bool bootstrap_only =
-              bootstrap_capture_active && !global_video[encChn]->hasDataCallback;
           const bool frame_is_bootstrap =
               stream_is_h265
                   ? isH265BootstrapFrame(frame_has_vps, frame_has_sps,
@@ -394,12 +399,26 @@ void VideoWorker::run() {
           }
 
           if (!frame_nalus.empty()) {
-            const bool queued_frame =
-                global_video[encChn]->msgChannel->write_batch_wait_all(
-                    frame_nalus.begin(), frame_nalus.end(),
-                    std::chrono::milliseconds(5));
+            VideoAccessUnit accessUnit;
+            accessUnit.time = frame_time;
+            accessUnit.durationInMicroseconds = frame_duration_us;
+            for (const auto &nal : frame_nalus) {
+              if (!needBootstrapParameterSets &&
+                  isParameterSetNal(nal.data, stream_is_h265)) {
+                continue;
+              }
+              appendAnnexBNalUnit(accessUnit.data, nal.data);
+            }
+
+            if (accessUnit.data.empty()) {
+              IMP_Encoder_ReleaseStream(encChn, &stream);
+              continue;
+            }
+
+            const bool queued_frame = global_video[encChn]->msgChannel->write_wait(
+                std::move(accessUnit), std::chrono::milliseconds(5));
             if (!queued_frame) {
-              congestion_drop_count += frame_nalus.size();
+              congestion_drop_count += 1;
               const size_t cleared_backlog =
                   global_video[encChn]->msgChannel->clear();
               global_video[encChn]->sync_required = true;
@@ -415,10 +434,10 @@ void VideoWorker::run() {
                                           << ". sink congested, forcing resync"
                                           << ", dropped "
                                           << congestion_drop_count
-                                          << " queued NAL(s) in the last interval"
+                                          << " queued access unit(s) in the last interval"
                                           << ", cleared_backlog:"
                                           << cleared_backlog
-                                          << ", frame packs:"
+                                          << ", frame nalus:"
                                           << frame_nalus.size()
                                           << ", packCount:" << stream.packCount
                                           << ", capacity:"
@@ -487,6 +506,12 @@ void VideoWorker::run() {
                  << (global_video[encChn]->onDataCallback == nullptr)
                  << " restartVideo:" << global_restart_video
                  << " runForJpeg:" << global_video[encChn]->run_for_jpeg);
+
+      // A fresh client session after idle must restart the RTP/RTCP timeline
+      // from the next hardware timestamp. Reusing the previous session's last
+      // frame timestamp makes the next legitimate gap look like jitter and
+      // causes stale-wallclock RTP timing on reconnect.
+      last_frame_timestamp_us = -1;
 
       global_video[encChn]->stream->stats.bps = 0;
       global_video[encChn]->stream->stats.fps = 0;

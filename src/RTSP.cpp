@@ -2,6 +2,7 @@
 #include "RuntimeGuard.hpp"
 #include "BackchannelServerMediaSubsession.hpp"
 #include "IMPBackchannel.hpp"
+#include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <stdio.h>
@@ -10,9 +11,89 @@
 #undef MODULE
 #define MODULE "RTSP"
 
+namespace {
+
+bool findAnnexBStartCode(const std::vector<uint8_t> &data, size_t from,
+                         size_t &startOffset, size_t &startCodeSize) {
+  for (size_t i = from; i + 3 < data.size(); ++i) {
+    if (data[i] == 0x00 && data[i + 1] == 0x00) {
+      if (data[i + 2] == 0x01) {
+        startOffset = i;
+        startCodeSize = 3;
+        return true;
+      }
+      if (data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+        startOffset = i;
+        startCodeSize = 4;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void captureParameterSetsFromAccessUnit(const VideoAccessUnit &accessUnit,
+                                        bool isH265, H264NALUnit &sps,
+                                        H264NALUnit &pps, H264NALUnit *&vps,
+                                        bool &haveSps, bool &havePps,
+                                        bool &haveVps) {
+  size_t nalOffset = 0;
+  size_t startCodeSize = 0;
+
+  while (findAnnexBStartCode(accessUnit.data, nalOffset, nalOffset,
+                             startCodeSize)) {
+    const size_t payloadStart = nalOffset + startCodeSize;
+    size_t nextNalOffset = 0;
+    const bool haveNext =
+        findAnnexBStartCode(accessUnit.data, payloadStart, nextNalOffset,
+                            startCodeSize);
+    const size_t payloadEnd = haveNext ? nextNalOffset : accessUnit.data.size();
+
+    if (payloadStart >= payloadEnd) {
+      nalOffset = haveNext ? nextNalOffset : accessUnit.data.size();
+      continue;
+    }
+
+    H264NALUnit unit;
+    unit.time = accessUnit.time;
+    unit.durationInMicroseconds = accessUnit.durationInMicroseconds;
+    unit.data.insert(unit.data.end(), accessUnit.data.begin() + payloadStart,
+                     accessUnit.data.begin() + payloadEnd);
+
+    const uint8_t nalType =
+        isH265 ? static_cast<uint8_t>((unit.data[0] & 0x7E) >> 1)
+               : static_cast<uint8_t>(unit.data[0] & 0x1F);
+
+    if (isH265) {
+      if (!haveVps && nalType == 32) {
+        vps = new H264NALUnit(unit);
+        haveVps = true;
+      } else if (!haveSps && nalType == 33) {
+        sps = unit;
+        haveSps = true;
+      } else if (!havePps && nalType == 34) {
+        pps = unit;
+        havePps = true;
+      }
+    } else {
+      if (!haveSps && nalType == 7) {
+        sps = unit;
+        haveSps = true;
+      } else if (!havePps && nalType == 8) {
+        pps = unit;
+        havePps = true;
+      }
+    }
+
+    nalOffset = haveNext ? nextNalOffset : accessUnit.data.size();
+  }
+}
+
+} // namespace
+
 bool RTSP::addSubsession(int chnNr, _stream &stream) {
   LOG_DEBUG("identify stream " << chnNr);
-  auto deviceSource = IMPDeviceSource<H264NALUnit, video_stream>::createNew(
+  auto deviceSource = IMPDeviceSource<VideoAccessUnit, video_stream>::createNew(
       *env, chnNr, global_video[chnNr], "video/pps/sps/vps");
   H264NALUnit sps;
   H264NALUnit pps;
@@ -27,7 +108,7 @@ bool RTSP::addSubsession(int chnNr, _stream &stream) {
   // Read from the stream until we capture the SPS and PPS. Only capture VPS if
   // needed.
   while (!have_pps || !have_sps || (is_h265 && !have_vps)) {
-    H264NALUnit unit;
+    VideoAccessUnit unit;
     if (!global_video[chnNr]->msgChannel->wait_read_for(
             &unit, std::chrono::milliseconds(250))) {
       if (!global_video[chnNr]->ready ||
@@ -43,36 +124,8 @@ bool RTSP::addSubsession(int chnNr, _stream &stream) {
     if (unit.data.empty()) {
       continue;
     }
-    if (is_h265) {
-      uint8_t nalType =
-          (unit.data[0] & 0x7E) >> 1; // H265 NAL unit type extraction
-      if (nalType == 33) {            // SPS for H265
-        LOG_DEBUG("Got SPS (H265)");
-        sps = unit;
-        have_sps = true;
-      } else if (nalType == 34) { // PPS for H265
-        LOG_DEBUG("Got PPS (H265)");
-        pps = unit;
-        have_pps = true;
-      } else if (nalType == 32) { // VPS, only for H265
-        LOG_DEBUG("Got VPS");
-        if (!vps)
-          vps = new H264NALUnit(unit); // Allocate and store VPS
-        have_vps = true;
-      }
-    } else {                                   // Assuming H264 if not H265
-      uint8_t nalType = (unit.data[0] & 0x1F); // H264 NAL unit type extraction
-      if (nalType == 7) {                      // SPS for H264
-        LOG_DEBUG("Got SPS (H264)");
-        sps = unit;
-        have_sps = true;
-      } else if (nalType == 8) { // PPS for H264
-        LOG_DEBUG("Got PPS (H264)");
-        pps = unit;
-        have_pps = true;
-      }
-      // No VPS in H264, so no need to check for it
-    }
+    captureParameterSetsFromAccessUnit(unit, is_h265, sps, pps, vps, have_sps,
+                                       have_pps, have_vps);
   }
   // deviceSource->deinit();
   delete deviceSource;
@@ -156,7 +209,8 @@ void RTSP::start() {
     LOG_ERROR("Failed to create RTSP server: " << env->getResultMsg() << "\n");
     return;
   }
-  OutPacketBuffer::maxSize = cfg->rtsp.out_buffer_size;
+  OutPacketBuffer::maxSize =
+      std::max(1024U * 1024U, static_cast<unsigned>(cfg->rtsp.out_buffer_size));
 
 #if defined(USE_AUDIO_STREAM_REPLICATOR)
   if (cfg->audio.input_enabled) {
